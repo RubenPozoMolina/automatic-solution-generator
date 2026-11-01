@@ -73,6 +73,7 @@ model: "provider/model-name"
 | `session_timeout` | number | Seconds to wait for an agent session; on expiry it is interrupted and the ticket phase is retried next sprint (default `1800`) |
 | `repository` | string | Optional Git remote of the generated project (e.g., `git@github.com:user/app.git`). The project is initialized as a repository with this `origin`, agents follow the `trunk-based-development` skill, and each ticket works on a short-lived branch `ticket/<ID>` that the orchestrator pushes after each completed phase and rebases and fast-forwards into the trunk only when the ticket is `done` (the branch is then deleted) |
 | `repository_branch` | string | Trunk branch used with `repository`. When omitted, the default branch of the remote is used if it exists, otherwise `main` |
+| `max_integration_attempts` | int | Attempts to integrate a finished ticket branch into the trunk (default `2`). On a conflict the trunk is merged into the branch and the implementing agent resolves it. Branches of closed tickets left unmerged by an earlier run are integrated when the generator starts and finishes |
 | `resume` | bool | Reuse an existing PRD and tickets and continue from the latest sprint (default `true`); set `false` or delete the project directory to start over |
 
 ## Usage

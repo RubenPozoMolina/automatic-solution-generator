@@ -34,6 +34,9 @@ PROJECT_MANAGER_AGENT = "project-manager"
 DEFAULT_GENERATION_FOLLOW_UPS = 2
 TICKET_RESULT_FOLLOW_UPS = 1
 DEFAULT_SESSION_TIMEOUT = 1800
+DEFAULT_MAX_INTEGRATION_ATTEMPTS = 2
+CONFLICT_RESOLUTION_FOLLOW_UPS = 1
+DEFAULT_CONFLICT_RESOLVER_AGENT = "software-architect"
 WRITE_TOOL_HINT = "with the `write` tool (arguments: `path`, `content`)"
 
 
@@ -82,6 +85,9 @@ class AutomaticSolutionGenerator:
         )
         self.session_timeout = float(config.get("session_timeout", DEFAULT_SESSION_TIMEOUT))
         self.resume = bool(config.get("resume", True))
+        self.max_integration_attempts = int(
+            config.get("max_integration_attempts", DEFAULT_MAX_INTEGRATION_ATTEMPTS)
+        )
 
     def _create_opencode_api(self) -> OpencodeAPI:
         try:
@@ -234,7 +240,10 @@ class AutomaticSolutionGenerator:
             )
         else:
             self._generate_tasks()
-        self._run_sprints(self._get_start_sprint())
+        start_sprint = self._get_start_sprint()
+        self._integrate_pending_branches(start_sprint)
+        self._run_sprints(start_sprint)
+        self._integrate_pending_branches(start_sprint)
 
     def _get_start_sprint(self) -> int:
         if not self.resume:
@@ -503,12 +512,103 @@ class AutomaticSolutionGenerator:
             return False
         moved = self._save_ticket_transition(updated_ticket, sprint, previous_status)
         if moved:
-            self.project_repository.publish(
+            integrate = is_closed(updated_ticket)
+            published = self.project_repository.publish(
                 ticket_id,
                 f"{ticket_id}: {previous_status} -> {updated_ticket.get('status')}",
-                integrate=is_closed(updated_ticket)
+                integrate=integrate
             )
+            if integrate and not published:
+                self._integrate_with_conflict_resolution(updated_ticket, sprint)
         return moved
+
+    def _integrate_pending_branches(self, sprint: int) -> None:
+        """Merges the branches of finished tickets that an earlier integration left behind."""
+        pending_branches = self.project_repository.get_unintegrated_branches()
+        if not pending_branches:
+            return
+        for ticket in self.load_tickets():
+            ticket_id = self._get_ticket_identifier(ticket)
+            if is_closed(ticket) and self.project_repository.get_ticket_branch(ticket_id) in pending_branches:
+                self._integrate_with_conflict_resolution(ticket, sprint)
+
+    def _integrate_with_conflict_resolution(self, ticket: dict[str, Any], sprint: int) -> bool:
+        ticket_id = self._get_ticket_identifier(ticket)
+        for attempt in range(1, self.max_integration_attempts + 1):
+            conflicted_files = self.project_repository.start_conflict_resolution(ticket_id)
+            if conflicted_files is None:
+                break
+            if conflicted_files:
+                self.logger.log(
+                    logging.INFO,
+                    f"Ticket {ticket_id} conflicts with the trunk in {', '.join(conflicted_files)}; "
+                    f"resolution attempt {attempt}/{self.max_integration_attempts}"
+                )
+                if not self._resolve_conflicts(ticket, sprint, conflicted_files):
+                    self.project_repository.abort_conflict_resolution()
+                    continue
+            if not self.project_repository.finish_conflict_resolution(ticket_id, conflicted_files):
+                self.project_repository.abort_conflict_resolution()
+                continue
+            if self.project_repository.publish(
+                ticket_id, f"{ticket_id}: integrate into trunk", integrate=True
+            ):
+                return True
+        self.logger.log(
+            logging.WARNING,
+            f"Ticket {ticket_id} is done but could not be integrated into the trunk; "
+            f"its branch '{self.project_repository.get_ticket_branch(ticket_id)}' was kept"
+        )
+        return False
+
+    def _resolve_conflicts(
+        self,
+        ticket: dict[str, Any],
+        sprint: int,
+        conflicted_files: list[str]
+    ) -> bool:
+        agent = (
+            ticket.get("implementedBy") or ticket.get("assignee") or DEFAULT_CONFLICT_RESOLVER_AGENT
+        )
+        try:
+            return self._process_until(
+                agent,
+                sprint,
+                self._build_conflict_resolution_prompt(ticket, conflicted_files),
+                [ticket["filepath"]],
+                lambda: not self.project_repository.find_conflict_markers(conflicted_files),
+                lambda: (
+                    f"Conflict markers are still present in: "
+                    f"{', '.join(self.project_repository.find_conflict_markers(conflicted_files))}. "
+                    f"Resolve them now, keeping the behaviour of both sides."
+                ),
+                CONFLICT_RESOLUTION_FOLLOW_UPS
+            )
+        except (SessionTimeoutError, SolutionGenerationError) as error:
+            self.logger.log(
+                logging.WARNING,
+                f"Conflict resolution for ticket {self._get_ticket_identifier(ticket)} failed: {error}"
+            )
+            return False
+
+    def _build_conflict_resolution_prompt(
+        self,
+        ticket: dict[str, Any],
+        conflicted_files: list[str]
+    ) -> str:
+        ticket_id = self._get_ticket_identifier(ticket)
+        repository = self.project_repository
+        return (
+            f"Ticket {ticket_id} is done, but its branch '{repository.get_ticket_branch(ticket_id)}' "
+            f"could not be merged into the trunk '{repository.trunk_branch}' because other finished "
+            f"tickets changed the same files. The project in {self.project_path} is checked out on "
+            f"that branch with '{repository.trunk_branch}' merged in and conflict markers left in: "
+            f"{', '.join(conflicted_files)}. Resolve every conflict keeping the behaviour of both sides: "
+            f"the trunk already holds the work of other tickets and this ticket must not remove it. "
+            f"Remove every conflict marker (<<<<<<<, =======, >>>>>>>), and run the affected tests "
+            f"in Docker following the docker-test-runner skill. Do not commit, push, switch branches "
+            f"or edit the ticket JSON: the orchestrator commits and integrates the result."
+        )
 
     @staticmethod
     def _get_ticket_identifier(ticket: dict[str, Any]) -> str:

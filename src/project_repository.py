@@ -26,6 +26,7 @@ GITIGNORE_ENTRIES = (
     "build/",
     "coverage/",
 )
+GIT_IDENTITY = ("-c", "user.name=ASG", "-c", "user.email=asg@localhost")
 GIT_ENVIRONMENT = {
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
@@ -126,7 +127,10 @@ class ProjectRepository:
             self._commit(f"WIP: unfinished work left on {current_branch}")
         if self._ref_exists(f"refs/heads/{branch}"):
             return self._run("checkout", branch)
-        start_point = self._get_trunk_start_point()
+        if self._has_remote_branch(branch) and self._run("fetch", REMOTE_NAME, branch):
+            start_point = f"{REMOTE_NAME}/{branch}"
+        else:
+            start_point = self._get_trunk_start_point()
         self._discard_untracked_gitignore()
         created = self._run("checkout", "-b", branch, *([start_point] if start_point else []))
         self._ensure_gitignore()
@@ -147,10 +151,7 @@ class ProjectRepository:
             return
         if not self._run("add", GITIGNORE_FILE_NAME, log_failure=False):
             return
-        if self._run(
-            "-c", "user.name=ASG", "-c", "user.email=asg@localhost",
-            "commit", "--message", "Initialize trunk"
-        ):
+        if self._run(*GIT_IDENTITY, "commit", "--message", "Initialize trunk"):
             self._run("push", "--set-upstream", REMOTE_NAME, self.trunk_branch)
 
     def _ref_exists(self, reference: str) -> bool:
@@ -164,10 +165,7 @@ class ProjectRepository:
         if self._run("diff", "--cached", "--quiet", log_failure=False):
             self.logger.log(logging.DEBUG, "No changes to commit in the project repository")
             return True
-        return self._run(
-            "-c", "user.name=ASG", "-c", "user.email=asg@localhost",
-            "commit", "--message", message
-        )
+        return self._run(*GIT_IDENTITY, "commit", "--message", message)
 
     def _push_branch(self, branch: str) -> bool:
         if not self._ref_exists(f"refs/heads/{branch}"):
@@ -198,10 +196,98 @@ class ProjectRepository:
     def _rebase_onto_remote_trunk(self) -> bool:
         if not self._run("fetch", REMOTE_NAME, self.trunk_branch):
             return False
-        if self._run("rebase", f"{REMOTE_NAME}/{self.trunk_branch}"):
+        remote_trunk = f"{REMOTE_NAME}/{self.trunk_branch}"
+        if self._run("merge-base", "--is-ancestor", remote_trunk, "HEAD", log_failure=False):
+            return True
+        if self._run("rebase", remote_trunk):
             return True
         self._run("rebase", "--abort", log_failure=False)
         return False
+
+    def get_unintegrated_branches(self) -> list[str]:
+        """Lists the ticket branches, local or remote, that still exist because they were not merged."""
+        if not self.is_configured() or not self._is_initialized():
+            return []
+        self._run("fetch", "--prune", REMOTE_NAME, log_failure=False)
+        references = self._read(
+            "for-each-ref", "--format=%(refname)",
+            f"refs/heads/{TICKET_BRANCH_PREFIX}", f"refs/remotes/{REMOTE_NAME}/{TICKET_BRANCH_PREFIX}"
+        )
+        branches = set()
+        for reference in (references or "").splitlines():
+            branches.add(re.sub(rf"^refs/(heads|remotes/{REMOTE_NAME})/", "", reference))
+        return sorted(branches)
+
+    def start_conflict_resolution(self, ticket_id: str) -> Optional[list[str]]:
+        """Merges the remote trunk into the ticket branch and leaves the conflicts for an agent.
+
+        Returns the conflicted files (empty when the merge was clean) or None when git failed.
+        """
+        if not self.is_configured():
+            return None
+        if not self._is_initialized() and not self.prepare():
+            return None
+        self._run("rebase", "--abort", log_failure=False)
+        self._run("merge", "--abort", log_failure=False)
+        branch = self.get_ticket_branch(ticket_id)
+        if not self._switch_to_branch(branch) or not self._commit(f"WIP: unfinished work left on {branch}"):
+            return None
+        if not self._run("fetch", REMOTE_NAME, self.trunk_branch):
+            return None
+        merged = self._run(
+            *GIT_IDENTITY, "merge", "--no-edit", f"{REMOTE_NAME}/{self.trunk_branch}",
+            log_failure=False
+        )
+        if merged:
+            return []
+        conflicted_files = self._read("diff", "--name-only", "--diff-filter=U")
+        if not conflicted_files:
+            self._run("merge", "--abort", log_failure=False)
+            self.logger.log(logging.WARNING, f"Could not merge trunk into '{branch}'")
+            return None
+        return self._drop_ignored_conflicts(conflicted_files.splitlines())
+
+    def _drop_ignored_conflicts(self, conflicted_files: list[str]) -> list[str]:
+        """Untracks conflicting files that `.gitignore` excludes (build output) instead of merging them."""
+        completed = self._execute(
+            ("check-ignore", "-z", "--no-index", "--stdin"),
+            input_text="\0".join(conflicted_files)
+        )
+        ignored_files = [path for path in (completed.stdout.split("\0") if completed else []) if path]
+        if ignored_files:
+            self._execute(
+                ("rm", "--cached", "--quiet", "--force", "--ignore-unmatch", "--", *ignored_files)
+            )
+        return [path for path in conflicted_files if path not in ignored_files]
+
+    def find_conflict_markers(self, files: list[str]) -> list[str]:
+        """Returns the files that still contain Git conflict markers."""
+        if not files:
+            return []
+        output = self._read(
+            "grep", "--no-index", "-lE", "-e", r"^(<{7}|>{7})( |$)", "--", *files
+        )
+        return output.splitlines() if output else []
+
+    def finish_conflict_resolution(self, ticket_id: str, files: list[str]) -> bool:
+        """Concludes the merge started by `start_conflict_resolution` once no markers remain."""
+        remaining = self.find_conflict_markers(files)
+        if remaining:
+            self.logger.log(
+                logging.WARNING,
+                f"Conflict markers remain in {', '.join(remaining)} for ticket {ticket_id}"
+            )
+            return False
+        self._ensure_gitignore()
+        self._untrack_ignored_files()
+        if not self._run("add", "--all"):
+            return False
+        if self._run("rev-parse", "--quiet", "--verify", "MERGE_HEAD", log_failure=False):
+            return self._run(*GIT_IDENTITY, "commit", "--no-edit")
+        return self._commit(f"{ticket_id}: resolve conflicts with {self.trunk_branch}")
+
+    def abort_conflict_resolution(self) -> None:
+        self._run("merge", "--abort", log_failure=False)
 
     def detect_remote_default_branch(self) -> Optional[str]:
         """Returns the default branch of the remote, or None when it has none or is unreachable."""
@@ -234,9 +320,9 @@ class ProjectRepository:
         )
         self.trunk_branch = remote_default_branch
 
-    def _has_remote_branch(self) -> bool:
+    def _has_remote_branch(self, branch: Optional[str] = None) -> bool:
         return self._run(
-            "ls-remote", "--exit-code", "--heads", REMOTE_NAME, self.trunk_branch,
+            "ls-remote", "--exit-code", "--heads", REMOTE_NAME, branch or self.trunk_branch,
             log_failure=False
         )
 

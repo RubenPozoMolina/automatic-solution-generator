@@ -721,3 +721,106 @@ def test_ticket_is_integrated_into_the_trunk_only_when_it_is_done(generator):
     generator.project_repository.publish.assert_called_once_with(
         "TASK-001", "TASK-001: in-testing -> done", integrate=True
     )
+
+
+def build_repository_with_conflict(conflicted_files, markers_after_agent=()):
+    repository = MagicMock()
+    repository.get_agent_instructions.return_value = ""
+    repository.get_ticket_branch.side_effect = lambda ticket_id: f"ticket/{ticket_id}"
+    repository.trunk_branch = "main"
+    repository.start_conflict_resolution.return_value = conflicted_files
+    repository.find_conflict_markers.return_value = list(markers_after_agent)
+    repository.finish_conflict_resolution.return_value = True
+    return repository
+
+
+def test_failed_integration_of_a_done_ticket_asks_the_agent_to_resolve_conflicts(generator):
+    write_ticket(
+        generator.get_tasks_path(),
+        {"id": "TASK-001", "status": "in-testing", "sprint": 0, "assignee": "qa-automation",
+         "implementedBy": "web-developer"}
+    )
+    generator.process = MagicMock(side_effect=fake_process(generator, []))
+    generator.project_repository = build_repository_with_conflict(["src/App.vue"])
+    generator.project_repository.publish.side_effect = [False, True]
+
+    assert generator._advance_sprint_tickets(0) is True
+
+    agents = [call.args[0] for call in generator.process.call_args_list]
+    assert agents == ["qa-automation", "web-developer"]
+    prompt = generator.process.call_args_list[1].args[2]
+    assert "src/App.vue" in prompt and "ticket/TASK-001" in prompt
+    generator.project_repository.finish_conflict_resolution.assert_called_once_with(
+        "TASK-001", ["src/App.vue"]
+    )
+    generator.project_repository.publish.assert_called_with(
+        "TASK-001", "TASK-001: integrate into trunk", integrate=True
+    )
+
+
+def test_integration_is_given_up_and_branch_kept_when_conflicts_are_not_resolved(generator):
+    write_ticket(
+        generator.get_tasks_path(),
+        {"id": "TASK-001", "status": "done", "sprint": 0, "implementedBy": "web-developer",
+         "filepath": "unused"}
+    )
+    ticket = generator.load_tickets()[0]
+    generator.process = MagicMock(side_effect=fake_process(generator, []))
+    generator._run_prompt = MagicMock()
+    generator.project_repository = build_repository_with_conflict(
+        ["src/App.vue"], markers_after_agent=["src/App.vue"]
+    )
+
+    assert generator._integrate_with_conflict_resolution(ticket, 0) is False
+
+    assert generator.project_repository.abort_conflict_resolution.call_count == 2
+    generator.project_repository.publish.assert_not_called()
+
+
+def test_clean_merge_of_the_trunk_is_integrated_without_asking_an_agent(generator):
+    write_ticket(generator.get_tasks_path(), {"id": "TASK-001", "status": "done"})
+    ticket = generator.load_tickets()[0]
+    generator.process = MagicMock()
+    generator.project_repository = build_repository_with_conflict([])
+    generator.project_repository.publish.return_value = True
+
+    assert generator._integrate_with_conflict_resolution(ticket, 0) is True
+
+    generator.process.assert_not_called()
+
+
+def test_integration_stops_when_the_trunk_cannot_be_merged(generator):
+    write_ticket(generator.get_tasks_path(), {"id": "TASK-001", "status": "done"})
+    ticket = generator.load_tickets()[0]
+    generator.process = MagicMock()
+    generator.project_repository = build_repository_with_conflict(None)
+
+    assert generator._integrate_with_conflict_resolution(ticket, 0) is False
+
+    generator.process.assert_not_called()
+    generator.project_repository.start_conflict_resolution.assert_called_once()
+
+
+def test_pending_branches_are_integrated_only_for_closed_tickets(generator):
+    write_ticket(generator.get_tasks_path(), {"id": "TASK-001", "status": "done"})
+    write_ticket(generator.get_tasks_path(), {"id": "TASK-002", "status": "in-progress"})
+    write_ticket(generator.get_tasks_path(), {"id": "TASK-003", "status": "done"})
+    generator.project_repository = build_repository_with_conflict([])
+    generator.project_repository.get_unintegrated_branches.return_value = [
+        "ticket/TASK-001", "ticket/TASK-002"
+    ]
+    generator.project_repository.publish.return_value = True
+
+    generator._integrate_pending_branches(0)
+
+    generator.project_repository.start_conflict_resolution.assert_called_once_with("TASK-001")
+
+
+def test_no_pending_branches_means_no_git_work(generator):
+    write_ticket(generator.get_tasks_path(), {"id": "TASK-001", "status": "done"})
+    generator.project_repository = build_repository_with_conflict([])
+    generator.project_repository.get_unintegrated_branches.return_value = []
+
+    generator._integrate_pending_branches(0)
+
+    generator.project_repository.start_conflict_resolution.assert_not_called()

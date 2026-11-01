@@ -404,3 +404,129 @@ def test_start_ticket_on_fresh_project_when_remote_trunk_already_has_gitignore(
     assert run_git(project_path, "symbolic-ref", "--short", "HEAD") == "ticket/S-001"
     gitignore = (project_path / ".gitignore").read_text(encoding="utf-8")
     assert "tasks/" in gitignore and "prd.md" in gitignore
+
+
+def create_conflicting_ticket(project_repository, project_path, remote, tmp_path):
+    project_repository.prepare()
+    write_and_publish(project_repository, project_path, "TASK-001", "a.txt", integrate=True)
+    project_repository.start_ticket("TASK-002")
+    colleague = tmp_path / "colleague"
+    run_git(tmp_path, "clone", str(remote), str(colleague))
+    (colleague / "a.txt").write_text("changed by colleague\n", encoding="utf-8")
+    run_git(colleague, "-c", "user.name=c", "-c", "user.email=c@c", "commit", "-am", "edit a")
+    run_git(colleague, "push", "origin", "main")
+    (project_path / "a.txt").write_text("changed by ticket\n", encoding="utf-8")
+    (project_path / "ticket.txt").write_text("ticket", encoding="utf-8")
+    assert project_repository.publish("TASK-002", "edit a", integrate=True) is False
+
+
+def test_start_conflict_resolution_reports_conflicted_files_and_markers(
+    project_repository, project_path, remote, tmp_path
+):
+    create_conflicting_ticket(project_repository, project_path, remote, tmp_path)
+
+    conflicted_files = project_repository.start_conflict_resolution("TASK-002")
+
+    assert conflicted_files == ["a.txt"]
+    assert project_repository.find_conflict_markers(conflicted_files) == ["a.txt"]
+    assert project_repository.find_conflict_markers(["ticket.txt"]) == []
+
+
+def test_finish_conflict_resolution_is_refused_while_markers_remain(
+    project_repository, project_path, remote, tmp_path
+):
+    create_conflicting_ticket(project_repository, project_path, remote, tmp_path)
+    conflicted_files = project_repository.start_conflict_resolution("TASK-002")
+
+    assert project_repository.finish_conflict_resolution("TASK-002", conflicted_files) is False
+
+    project_repository.abort_conflict_resolution()
+    assert project_repository.find_conflict_markers(["a.txt"]) == []
+
+
+def test_resolved_conflicts_are_integrated_into_trunk_and_branch_is_deleted(
+    project_repository, project_path, remote, tmp_path
+):
+    create_conflicting_ticket(project_repository, project_path, remote, tmp_path)
+    conflicted_files = project_repository.start_conflict_resolution("TASK-002")
+    (project_path / "a.txt").write_text("changed by colleague and ticket\n", encoding="utf-8")
+
+    assert project_repository.finish_conflict_resolution("TASK-002", conflicted_files) is True
+    assert project_repository.publish("TASK-002", "integrate", integrate=True) is True
+
+    assert run_git(remote, "show", "main:a.txt") == "changed by colleague and ticket"
+    assert "ticket.txt" in run_git(remote, "ls-tree", "--name-only", "main").splitlines()
+    assert "ticket/TASK-002" not in list_branches(remote)
+    assert run_git(project_path, "symbolic-ref", "--short", "HEAD") == "main"
+
+
+def test_clean_merge_of_trunk_needs_no_agent(project_repository, project_path, remote, tmp_path):
+    project_repository.prepare()
+    write_and_publish(project_repository, project_path, "TASK-001", "a.txt", integrate=True)
+    write_and_publish(project_repository, project_path, "TASK-002", "b.txt")
+    colleague = tmp_path / "colleague"
+    run_git(tmp_path, "clone", str(remote), str(colleague))
+    (colleague / "c.txt").write_text("c", encoding="utf-8")
+    run_git(colleague, "add", "c.txt")
+    run_git(colleague, "-c", "user.name=c", "-c", "user.email=c@c", "commit", "-m", "add c")
+    run_git(colleague, "push", "origin", "main")
+
+    assert project_repository.start_conflict_resolution("TASK-002") == []
+    assert project_repository.publish("TASK-002", "integrate", integrate=True) is True
+
+    assert "ticket/TASK-002" not in list_branches(remote)
+
+
+def test_get_unintegrated_branches_lists_local_and_remote_ticket_branches(
+    project_repository, project_path, remote, tmp_path
+):
+    project_repository.prepare()
+    write_and_publish(project_repository, project_path, "TASK-001", "a.txt")
+    write_and_publish(project_repository, project_path, "TASK-002", "b.txt", integrate=True)
+    other_clone = ProjectRepository(str(tmp_path / "other"), str(remote), project_repository.logger)
+    other_clone.prepare()
+
+    assert project_repository.get_unintegrated_branches() == ["ticket/TASK-001"]
+    assert other_clone.get_unintegrated_branches() == ["ticket/TASK-001"]
+
+
+def test_start_ticket_recovers_a_branch_that_only_exists_on_the_remote(
+    project_repository, project_path, remote, tmp_path
+):
+    project_repository.prepare()
+    write_and_publish(project_repository, project_path, "TASK-001", "a.txt")
+    fresh_clone = ProjectRepository(str(tmp_path / "fresh"), str(remote), project_repository.logger)
+    fresh_clone.prepare()
+
+    assert fresh_clone.start_ticket("TASK-001") is True
+
+    assert (tmp_path / "fresh" / "a.txt").exists()
+
+
+def commit_forced(directory, file_name, content, message):
+    (directory / file_name).parent.mkdir(parents=True, exist_ok=True)
+    (directory / file_name).write_text(content, encoding="utf-8")
+    run_git(directory, "add", "--force", file_name)
+    run_git(directory, "-c", "user.name=c", "-c", "user.email=c@c", "commit", "-m", message)
+
+
+def test_conflicts_in_ignored_build_output_are_not_left_for_the_agent(
+    project_repository, project_path, remote, tmp_path
+):
+    project_repository.prepare()
+    write_and_publish(project_repository, project_path, "TASK-001", "a.txt", integrate=True)
+    project_repository.start_ticket("TASK-002")
+    colleague = tmp_path / "colleague"
+    run_git(tmp_path, "clone", str(remote), str(colleague))
+    commit_forced(colleague, "dist/index.html", "trunk build", "trunk build")
+    run_git(colleague, "push", "origin", "main")
+    commit_forced(project_path, "dist/index.html", "ticket build", "ticket build")
+    (project_path / "b.txt").write_text("b", encoding="utf-8")
+    assert project_repository.publish("TASK-002", "add b", integrate=True) is False
+
+    assert project_repository.start_conflict_resolution("TASK-002") == []
+    assert project_repository.finish_conflict_resolution("TASK-002", []) is True
+    assert project_repository.publish("TASK-002", "integrate", integrate=True) is True
+
+    assert "b.txt" in run_git(remote, "ls-tree", "--name-only", "main").splitlines()
+    assert "dist" not in run_git(remote, "ls-tree", "--name-only", "main").splitlines()
