@@ -42,9 +42,13 @@ commit on it (and push it when asked).
 5. **Unfinished features go behind a flag**, not behind a branch (feature flags or a disabled
    entry point), so incomplete work can still be integrated.
 6. **No force pushes** (`--force` is forbidden). Resolve conflicts with a rebase.
-7. **Never commit** secrets, `node_modules/`, logs, `*.pid`, binaries (`*.deb`) or QA artifacts
+7. **Never edit or replace the orchestrator's `.gitignore` entries.** Only append new lines; never
+   rewrite or delete the file, and never remove `node_modules/`. The entry is `node_modules/`
+   (no leading dot). The orchestrator restores missing entries and untracks ignored files before
+   each commit, but do not rely on it. Check with `git status --short` before committing.
+8. **Never commit** secrets, `node_modules/`, logs, `*.pid`, binaries (`*.deb`) or QA artifacts
    (`qa-artifacts/`, `test-results/`).
-8. **Reviews are fast and small.** The `in-review` phase reviews the commit(s) on the ticket
+9. **Reviews are fast and small.** The `in-review` phase reviews the commit(s) on the ticket
    branch (`git log origin/<trunk>..HEAD`, `git diff origin/<trunk>...HEAD`); the reviewer requests
    changes as follow-up commits on the same branch. Merging into the trunk is done by the
    orchestrator once the ticket is `done`.

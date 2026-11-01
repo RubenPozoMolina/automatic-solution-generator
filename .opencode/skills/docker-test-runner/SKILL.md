@@ -31,8 +31,14 @@ container gives you:
 3. **Never weaken the container**: no `--privileged`, no `--network host`, no mounting
    `/var/run/docker.sock`, no mounting `/`, `$HOME`, or `~/.ssh`.
 4. **Mount only the project directory** and only what the run needs (read-only whenever possible).
-5. **Always clean up** containers and networks you create (`--rm`, `docker network rm`).
-6. If Docker itself is unavailable, do not fall back to the host. Follow the *Blocked Protocol*
+5. **Always run as the host user**: every `docker run` / `docker compose run` that mounts the project
+   read-write must pass `--user "$(id -u):$(id -g)"`. A container running as root leaves root-owned
+   files (`dist/`, `node_modules/`, `coverage/`) in the project that the host user, Git and the
+   orchestrator can no longer modify or delete (`Permission denied`, `could not detach HEAD`).
+6. **Never commit build output**: `dist/`, `build/`, `coverage/`, `node_modules/` and `qa-artifacts/`
+   are git-ignored. Build into a `tmpfs` or a named volume when the result is not needed on the host.
+7. **Always clean up** containers and networks you create (`--rm`, `docker network rm`).
+8. If Docker itself is unavailable, do not fall back to the host. Follow the *Blocked Protocol*
    of the `docker-image-manager` skill and the `ticket-workflow` skill.
 
 ## Images
@@ -64,6 +70,7 @@ docker run --rm \
   --memory 2g \
   --shm-size 1g \
   --user "$(id -u):$(id -g)" \
+  --tmpfs /tmp -e HOME=/tmp -e npm_config_cache=/tmp/.npm \
   -v "$PROJECT_DIR":/work:ro \
   -v "$PROJECT_DIR/qa-artifacts":/artifacts \
   -w /work \
@@ -75,6 +82,12 @@ Notes:
 
 - Use `-v "$PROJECT_DIR":/work` (read-write) only when the tool must write inside the project
   (for example `node_modules`); prefer a `tmpfs` or copying into the container otherwise.
+- With `--user "$(id -u):$(id -g)"` the user has no home directory in the container, so give tools a
+  writable one: `--tmpfs /tmp -e HOME=/tmp -e npm_config_cache=/tmp/.npm`.
+- Never use `sudo`, and never run `chown`/`chmod` on project files to work around permissions:
+  fix the `docker run` command instead. If files are already root-owned, remove them with a
+  container that mounts the project (`docker run --rm -v "$PROJECT_DIR":/work alpine rm -rf /work/dist`)
+  and report it in `resultEvidence`.
 - Chromium inside the container is launched with `--no-sandbox`; the container is the sandbox.
 - The permission rules deny, for `docker run` and `docker create`: `--privileged`, `--device`,
   `--security-opt ...unconfined`, host namespaces (`--network`, `--net`, `--pid`, `--ipc`, `--uts`,
@@ -107,6 +120,7 @@ docker run --rm --network "$NETWORK" curlimages/curl:8.10.1 \
 # run the browser tests against http://app-$TICKET_ID:8080/
 docker run --rm --network "$NETWORK" --init --cap-drop ALL \
   --security-opt no-new-privileges --shm-size 1g \
+  --user "$(id -u):$(id -g)" --tmpfs /tmp -e HOME=/tmp \
   -e BASE_URL="http://app-$TICKET_ID:8080/" \
   -v "$PROJECT_DIR":/work:ro \
   -v "$PROJECT_DIR/qa-artifacts":/artifacts \

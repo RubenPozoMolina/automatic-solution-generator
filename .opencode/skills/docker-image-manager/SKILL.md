@@ -287,6 +287,8 @@ docker push registry.example.com/my-app:${VERSION:-latest}
 # Create test container with specific dependencies
 docker run -d \
   --name test-runner \
+  --user "$(id -u):$(id -g)" \
+  --tmpfs /tmp -e HOME=/tmp -e npm_config_cache=/tmp/.npm \
   -e CI=true \
   -e TEST_TIMEOUT=30000 \
   -v $(pwd)/test-results:/test-results \
@@ -308,6 +310,7 @@ docker build -t my-app:dev .
 # Run with hot-reload support
 docker run -d \
   -p 3000:3000 \
+  --user "$(id -u):$(id -g)" \
   -v $(pwd):/app \
   -v my-app-node-modules:/app/node_modules \
   -e NODE_ENV=development \
@@ -351,8 +354,11 @@ docker run -it <image-name> /bin/bash
 
 ### Permission denied when mounting volumes
 ```bash
-# Ensure correct file permissions
-chmod -R 755 $(pwd)/test-data
+# Run the container as the host user so files it writes are not owned by root
+docker run --user "$(id -u):$(id -g)" -v $(pwd)/test-data:/data my-app:1.0.0
+
+# Root-owned files left by an earlier run: remove them from a container, never with sudo
+docker run --rm -v $(pwd):/work alpine rm -rf /work/dist
 ```
 
 ## Success Criteria

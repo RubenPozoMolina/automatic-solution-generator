@@ -256,3 +256,151 @@ def test_integration_reaches_remote_default_branch_without_creating_another_trun
     assert list_branches(remote_with_master) == ["master"]
     files = run_git(remote_with_master, "ls-tree", "--name-only", "master").splitlines()
     assert "index.html" in files and "README.md" in files
+
+
+def create_node_modules(project_path):
+    package_directory = project_path / "node_modules" / "left-pad"
+    package_directory.mkdir(parents=True)
+    (package_directory / "index.js").write_text("module.exports = 1", encoding="utf-8")
+    nested_directory = project_path / "e2e" / "node_modules" / "nested"
+    nested_directory.mkdir(parents=True)
+    (nested_directory / "index.js").write_text("module.exports = 2", encoding="utf-8")
+
+
+def list_tracked_files(remote, branch):
+    return run_git(remote, "ls-tree", "-r", "--name-only", branch).splitlines()
+
+
+def test_publish_ignores_node_modules_when_agent_rewrites_gitignore_with_a_typo(
+    project_repository, project_path, remote
+):
+    project_repository.prepare()
+    project_repository.start_ticket("S-001")
+    (project_path / ".gitignore").write_text(".node_modules/\ndist/\n", encoding="utf-8")
+    create_node_modules(project_path)
+    (project_path / "package.json").write_text("{}", encoding="utf-8")
+
+    assert project_repository.publish("S-001", "S-001: scaffold") is True
+
+    tracked_files = list_tracked_files(remote, "ticket/S-001")
+    assert "package.json" in tracked_files
+    assert not [path for path in tracked_files if "node_modules" in path]
+
+
+def test_publish_ignores_node_modules_when_agent_deletes_gitignore(
+    project_repository, project_path, remote
+):
+    project_repository.prepare()
+    project_repository.start_ticket("S-001")
+    (project_path / ".gitignore").unlink()
+    create_node_modules(project_path)
+
+    assert project_repository.publish("S-001", "S-001: scaffold") is True
+
+    assert not [path for path in list_tracked_files(remote, "ticket/S-001") if "node_modules" in path]
+
+
+def create_orchestrator_files(project_path):
+    (project_path / "tasks").mkdir()
+    (project_path / "tasks" / "story-S-007.json").write_text("{}", encoding="utf-8")
+    (project_path / "prd.md").write_text("# PRD", encoding="utf-8")
+
+
+def test_orchestrator_files_stay_on_disk_when_switching_between_tickets(
+    project_repository, project_path, remote
+):
+    project_repository.prepare()
+    project_repository.start_ticket("S-001")
+    create_orchestrator_files(project_path)
+    (project_path / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    assert project_repository.publish("S-001", "S-001: scaffold") is True
+    project_repository.start_ticket("S-007")
+
+    assert (project_path / "tasks" / "story-S-007.json").exists()
+    assert (project_path / "prd.md").exists()
+    tracked_files = list_tracked_files(remote, "ticket/S-001")
+    assert "index.html" in tracked_files
+    assert "prd.md" not in tracked_files
+    assert not [path for path in tracked_files if path.startswith("tasks/")]
+
+
+def test_publish_untracks_ignored_files_that_were_already_committed(
+    project_repository, project_path, remote
+):
+    project_repository.prepare()
+    project_repository.start_ticket("S-001")
+    create_node_modules(project_path)
+    (project_path / ".gitignore").write_text("", encoding="utf-8")
+    run_git(project_path, "add", "--all", "--force")
+    run_git(project_path, "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-m", "oops")
+    (project_path / "package.json").write_text("{}", encoding="utf-8")
+
+    assert project_repository.publish("S-001", "S-001: fix") is True
+
+    tracked_files = list_tracked_files(remote, "ticket/S-001")
+    assert "package.json" in tracked_files
+    assert not [path for path in tracked_files if "node_modules" in path]
+    assert (project_path / "node_modules" / "left-pad" / "index.js").exists()
+
+
+BUILD_OUTPUT_DIRECTORIES = ("dist", "build", "coverage")
+
+
+def create_build_output(project_path):
+    for directory in BUILD_OUTPUT_DIRECTORIES:
+        (project_path / directory / "assets").mkdir(parents=True)
+        (project_path / directory / "assets" / "index-abc123.js").write_text("1", encoding="utf-8")
+
+
+def list_build_output(tracked_files):
+    return [path for path in tracked_files if path.split("/")[0] in BUILD_OUTPUT_DIRECTORIES]
+
+
+def test_publish_never_tracks_build_output(project_repository, project_path, remote):
+    project_repository.prepare()
+    project_repository.start_ticket("S-001")
+    create_build_output(project_path)
+    (project_path / "package.json").write_text("{}", encoding="utf-8")
+
+    assert project_repository.publish("S-001", "S-001: scaffold") is True
+
+    tracked_files = list_tracked_files(remote, "ticket/S-001")
+    assert "package.json" in tracked_files
+    assert not list_build_output(tracked_files)
+
+
+def test_publish_untracks_build_output_that_was_already_committed(
+    project_repository, project_path, remote
+):
+    project_repository.prepare()
+    project_repository.start_ticket("S-001")
+    create_build_output(project_path)
+    (project_path / ".gitignore").write_text("", encoding="utf-8")
+    run_git(project_path, "add", "--all", "--force")
+    run_git(project_path, "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-m", "oops")
+    (project_path / "package.json").write_text("{}", encoding="utf-8")
+
+    assert project_repository.publish("S-001", "S-001: fix") is True
+
+    assert not list_build_output(list_tracked_files(remote, "ticket/S-001"))
+    assert (project_path / "dist" / "assets" / "index-abc123.js").exists()
+
+
+def test_start_ticket_on_fresh_project_when_remote_trunk_already_has_gitignore(
+    project_repository, project_path, remote, tmp_path
+):
+    seed_path = tmp_path / "seed"
+    run_git(tmp_path, "clone", str(remote), str(seed_path))
+    run_git(seed_path, "checkout", "-b", "main")
+    (seed_path / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+    run_git(seed_path, "add", "--all")
+    run_git(seed_path, "-c", "user.name=seed", "-c", "user.email=seed@example.com", "commit", "-m", "init")
+    run_git(seed_path, "push", "origin", "main")
+
+    assert project_repository.prepare() is True
+    assert project_repository.start_ticket("S-001") is True
+
+    assert run_git(project_path, "symbolic-ref", "--short", "HEAD") == "ticket/S-001"
+    gitignore = (project_path / ".gitignore").read_text(encoding="utf-8")
+    assert "tasks/" in gitignore and "prd.md" in gitignore

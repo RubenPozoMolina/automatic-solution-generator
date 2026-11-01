@@ -166,3 +166,30 @@ def test_hardened_docker_rules_do_not_block_project_mounts_or_minimal_capabiliti
 @pytest.mark.parametrize("agent_name", ["project-manager", "product-owner", "business-analyst"])
 def test_planning_agents_cannot_run_shell_commands(opencode_config, agent_name):
     assert opencode_config["agent"][agent_name]["permission"]["bash"] == "deny"
+
+
+def read_skill(skill_name):
+    return (OPENCODE_DIRECTORY / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_docker_test_runner_requires_running_containers_as_the_host_user():
+    skill = read_skill("docker-test-runner")
+
+    assert "Always run as the host user" in skill
+    assert 'Never use `sudo`' in skill
+    assert "`dist/`, `build/`, `coverage/`" in skill
+
+
+@pytest.mark.parametrize("skill_name", ["docker-test-runner", "docker-image-manager"])
+def test_container_examples_that_mount_the_project_read_write_run_as_the_host_user(skill_name):
+    code_blocks = re.findall(r"```bash\n(.*?)```", read_skill(skill_name), re.DOTALL)
+    read_write_runs = [
+        block for block in code_blocks
+        for command in re.split(r"\n(?=docker run)", block)
+        if command.startswith("docker run")
+        and re.search(r'-v "?(\$PROJECT_DIR|\$\(pwd\))"?(/[^:\s]*)?:/(work|app)\b(?!/)(?!:ro)', command)
+        and "--user" not in command
+        and "rm -rf" not in command
+    ]
+
+    assert not read_write_runs

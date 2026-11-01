@@ -13,6 +13,8 @@ GITIGNORE_FILE_NAME = ".gitignore"
 HEAD_REFERENCE_PREFIX = "ref: refs/heads/"
 TICKET_BRANCH_PREFIX = "ticket/"
 GITIGNORE_ENTRIES = (
+    "tasks/",
+    "prd.md",
     "node_modules/",
     "*.log",
     "*.pid",
@@ -20,6 +22,9 @@ GITIGNORE_ENTRIES = (
     ".ticket-*.json",
     "test-results/",
     "qa-artifacts/",
+    "dist/",
+    "build/",
+    "coverage/",
 )
 GIT_ENVIRONMENT = {
     "GIT_TERMINAL_PROMPT": "0",
@@ -122,7 +127,10 @@ class ProjectRepository:
         if self._ref_exists(f"refs/heads/{branch}"):
             return self._run("checkout", branch)
         start_point = self._get_trunk_start_point()
-        return self._run("checkout", "-b", branch, *([start_point] if start_point else []))
+        self._discard_untracked_gitignore()
+        created = self._run("checkout", "-b", branch, *([start_point] if start_point else []))
+        self._ensure_gitignore()
+        return created
 
     def _get_trunk_start_point(self) -> Optional[str]:
         if self._has_remote_branch() and self._run("fetch", REMOTE_NAME, self.trunk_branch):
@@ -149,6 +157,8 @@ class ProjectRepository:
         return self._run("rev-parse", "--verify", "--quiet", reference, log_failure=False)
 
     def _commit(self, message: str) -> bool:
+        self._ensure_gitignore()
+        self._untrack_ignored_files()
         if not self._run("add", "--all"):
             return False
         if self._run("diff", "--cached", "--quiet", log_failure=False):
@@ -241,6 +251,13 @@ class ProjectRepository:
             return self._run("remote", "set-url", REMOTE_NAME, self.remote_url)
         return True
 
+    def _discard_untracked_gitignore(self) -> None:
+        """Removes the generated `.gitignore` when the trunk brings its own, which would clash on checkout."""
+        path = os.path.join(self.project_path, GITIGNORE_FILE_NAME)
+        is_tracked = self._run("ls-files", "--error-unmatch", GITIGNORE_FILE_NAME, log_failure=False)
+        if os.path.isfile(path) and not is_tracked:
+            os.remove(path)
+
     def _ensure_gitignore(self) -> None:
         path = os.path.join(self.project_path, GITIGNORE_FILE_NAME)
         existing_entries = set()
@@ -252,6 +269,21 @@ class ProjectRepository:
             return
         with open(path, "a", encoding="utf-8") as file:
             file.write("\n".join(missing_entries) + "\n")
+
+    def _untrack_ignored_files(self) -> None:
+        """Removes from the index the files that are tracked although `.gitignore` excludes them."""
+        ignored_files = self._read("ls-files", "-z", "--cached", "--ignored", "--exclude-standard")
+        if not ignored_files:
+            return
+        self.logger.log(
+            logging.WARNING,
+            f"Untracking {len(ignored_files.strip(chr(0)).split(chr(0)))} ignored files "
+            f"(for example node_modules) from the project repository"
+        )
+        self._execute(
+            ("rm", "--cached", "--quiet", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"),
+            input_text=ignored_files
+        )
 
     def _run(self, *arguments: str, log_failure: bool = True) -> bool:
         completed = self._execute(arguments)
@@ -271,12 +303,17 @@ class ProjectRepository:
             return None
         return completed.stdout.strip()
 
-    def _execute(self, arguments: tuple[str, ...]) -> Optional[subprocess.CompletedProcess]:
+    def _execute(
+        self,
+        arguments: tuple[str, ...],
+        input_text: Optional[str] = None
+    ) -> Optional[subprocess.CompletedProcess]:
         try:
             return subprocess.run(
                 ["git", *arguments],
                 cwd=self.project_path,
                 env={**os.environ, **GIT_ENVIRONMENT},
+                input=input_text,
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
