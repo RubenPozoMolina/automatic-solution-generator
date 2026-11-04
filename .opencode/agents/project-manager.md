@@ -63,6 +63,9 @@ Apply these minimums:
 - Every P0 feature and every acceptance criterion must map to at least one task.
 - Create explicit tasks for cross-cutting work: tests, accessibility, error handling,
   performance validation, and documentation when the PRD requires them.
+- Create one "Repository hygiene: audit `.gitignore`" task for `devops-engineer` that depends on the
+  scaffolding/implementation tasks, so the ignore rules match the stack that was really used. Also
+  create it whenever an agent reports unignored generated files.
 - Create `subtask` tickets only when a task cannot be implemented in one focused session.
 
 Before finishing:
@@ -96,7 +99,7 @@ Analyze available agents and assign tasks appropriately:
 - `database-expert` - Data modeling, PostgreSQL integration (schema import/export, DDL, migrations)
 - `security-expert` - Threat modeling, vulnerability assessment, security testing in containers, DevSecOps
 - `web-developer` or `frontend-developer` - UI, client-side code
-- `devops-engineer` - Infrastructure, CI/CD, deployment
+- `devops-engineer` - Infrastructure, CI/CD, deployment, repository hygiene (`.gitignore` audit)
 - `qa-automation` - Automated testing, test frameworks
 - `qa-manual` - Manual testing, UX verification
 

@@ -344,6 +344,43 @@ def test_publish_untracks_ignored_files_that_were_already_committed(
     assert (project_path / "node_modules" / "left-pad" / "index.js").exists()
 
 
+PROCESS_OUTPUT_FILES = ("app3-out.txt", "server-err.txt", "run.out", "scratch.tmp")
+
+
+def create_process_output(project_path):
+    for file_name in PROCESS_OUTPUT_FILES:
+        (project_path / file_name).write_text("output", encoding="utf-8")
+
+
+def test_publish_never_tracks_redirected_process_output(project_repository, project_path, remote):
+    project_repository.prepare()
+    project_repository.start_ticket("S-001")
+    create_process_output(project_path)
+    (project_path / "package.json").write_text("{}", encoding="utf-8")
+
+    assert project_repository.publish("S-001", "S-001: scaffold") is True
+
+    tracked_files = list_tracked_files(remote, "ticket/S-001")
+    assert "package.json" in tracked_files
+    assert not set(PROCESS_OUTPUT_FILES) & set(tracked_files)
+
+
+def test_publish_untracks_process_output_that_was_already_committed(
+    project_repository, project_path, remote
+):
+    project_repository.prepare()
+    project_repository.start_ticket("S-001")
+    (project_path / ".gitignore").write_text("", encoding="utf-8")
+    create_process_output(project_path)
+    run_git(project_path, "add", "--all")
+    run_git(project_path, "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-m", "oops")
+
+    assert project_repository.publish("S-001", "S-001: cleanup") is True
+
+    assert not set(PROCESS_OUTPUT_FILES) & set(list_tracked_files(remote, "ticket/S-001"))
+    assert (project_path / "app3-out.txt").exists()
+
+
 BUILD_OUTPUT_DIRECTORIES = ("dist", "build", "coverage")
 
 

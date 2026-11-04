@@ -174,6 +174,35 @@ Load the `docker-test-runner` skill before running any test, build or server.
   section of the README, so every other agent can run the tests the same way.
 - Record the `docker` command and image tag you used in `resultEvidence`.
 
+## Repository Hygiene (`.gitignore` owner)
+
+You are the only agent responsible for auditing what the project repository tracks. The work
+must be **language and platform agnostic**: never assume a stack, detect it from the repository.
+
+When a ticket asks for repository hygiene (or a blocker ticket reports unwanted files):
+
+1. **Detect the stack** from marker files, for example `package.json` (Node.js), `pyproject.toml`/
+   `requirements.txt` (Python), `pom.xml`/`build.gradle` (JVM), `go.mod` (Go), `Cargo.toml` (Rust),
+   `*.csproj` (.NET), `composer.json` (PHP), `Gemfile` (Ruby), `Dockerfile`/`docker-compose*.yml`
+   (containers), `*.tf` (Terraform).
+2. **Audit the tracked files** with `git ls-files` and `git status --short --ignored`. Flag
+   anything that is generated or local instead of source:
+   - dependencies and caches (`node_modules/`, `.venv/`, `__pycache__/`, `target/`, `vendor/`)
+   - build and test output (`dist/`, `build/`, `coverage/`, `test-results/`, `qa-artifacts/`)
+   - redirected process output and logs (`*-out.txt`, `*-err.txt`, `*.out`, `*.log`, `*.pid`)
+   - secrets and local configuration (`.env`, `*.pem`, `*.key`, `*.tfstate`)
+   - editor, OS and temporary files (`.idea/`, `.DS_Store`, `*.swp`, `*.tmp`)
+   - binaries and large files (`*.deb`, `*.zip`, `*.jar` that are not sources)
+3. **Fix the `.gitignore`**: append the patterns that fit the detected stack. Never rewrite or
+   delete the file and never remove the orchestrator's entries (see `trunk-based-development`).
+4. **Untrack what was committed by mistake**: `git rm --cached <path>` (never delete the file from
+   disk unless it is clearly garbage), then commit with the `TICKET-ID:` prefix.
+5. **Treat leaked secrets as a security finding**: do not just untrack them, report them in
+   `resultEvidence` so they can be rotated, because they remain in the git history.
+6. **Prevent recurrence**: where a command redirects output, make it write to `/tmp` or
+   `qa-artifacts/` instead of the repository root, and fix the scripts or docs that cause it.
+7. Record in `resultEvidence` the detected stack, the added patterns and the untracked files.
+
 ## Version Control (trunk-based development)
 
 When the prompt names a repository, load the `trunk-based-development` skill: commit small

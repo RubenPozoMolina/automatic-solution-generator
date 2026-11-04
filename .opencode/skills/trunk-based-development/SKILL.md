@@ -48,7 +48,12 @@ commit on it (and push it when asked).
    each commit, but do not rely on it. Check with `git status --short` before committing.
 8. **Never commit** secrets, `node_modules/`, logs, `*.pid`, binaries (`*.deb`) or QA artifacts
    (`qa-artifacts/`, `test-results/`).
-9. **Reviews are fast and small.** The `in-review` phase reviews the commit(s) on the ticket
+9. **Repository hygiene belongs to `devops-engineer`.** Redirect the output of processes you run
+   (servers, test runs) to `/tmp` or `qa-artifacts/`, never to files in the repository root such as
+   `app-out.txt`. If `git status --short` shows generated or local files that no pattern ignores,
+   do not commit them: create a ticket for `devops-engineer` (type `task`, title "Repository
+   hygiene: update .gitignore") listing the files, and add it to `dependencies` only if it blocks you.
+10. **Reviews are fast and small.** The `in-review` phase reviews the commit(s) on the ticket
    branch (`git log origin/<trunk>..HEAD`, `git diff origin/<trunk>...HEAD`); the reviewer requests
    changes as follow-up commits on the same branch. Merging into the trunk is done by the
    orchestrator once the ticket is `done`.
@@ -131,5 +136,5 @@ readable, and record the commit hashes in `resultEvidence` (for example `commit:
 - [ ] Commits are small, with `TICKET-ID:` prefix
 - [ ] Work committed on the ticket branch and pushed (or `push-failed` documented)
 - [ ] Nothing committed or pushed directly to the trunk
-- [ ] No secrets, logs, binaries or artifacts committed
+- [ ] No secrets, logs, binaries or artifacts committed (unignored leftovers reported to `devops-engineer`)
 - [ ] Commit hashes listed in `resultEvidence`
