@@ -78,6 +78,30 @@ class SprintPlanner:
             )
         return fixed_tickets
 
+    def remove_unknown_dependencies(self) -> list[dict[str, Any]]:
+        """Drops dependencies on tickets that do not exist.
+
+        A dependency on a missing ticket can never be closed, so the dependent ticket would
+        stay in the backlog forever.
+        """
+        tickets = self.repository.load_tickets()
+        known_ids = {str(ticket.get("id")) for ticket in tickets}
+        fixed_tickets = []
+        for ticket in tickets:
+            dependencies = ticket.get("dependencies") or []
+            kept = [dependency for dependency in dependencies if str(dependency) in known_ids]
+            if len(kept) == len(dependencies):
+                continue
+            ticket["dependencies"] = kept
+            self.repository.save_ticket(ticket)
+            fixed_tickets.append(ticket)
+            self.logger.log(
+                logging.WARNING,
+                f"Removed dependencies of {self.ticket_key(ticket)} on unknown tickets "
+                f"({sorted(set(map(str, dependencies)) - set(map(str, kept)))})"
+            )
+        return fixed_tickets
+
     @staticmethod
     def _get_parent_id(ticket: dict[str, Any]) -> Optional[str]:
         for field in PARENT_FIELDS:

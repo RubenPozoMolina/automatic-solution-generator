@@ -305,6 +305,33 @@ def test_remove_ancestor_dependencies_survives_parent_cycles(repository, tasks_p
     assert len(planner.remove_ancestor_dependencies()) == 2
 
 
+def test_remove_unknown_dependencies_drops_only_missing_tickets(repository, tasks_path, planner):
+    write_ticket(tasks_path, build_ticket("TASK-001"))
+    write_ticket(tasks_path, build_ticket("TASK-002", dependencies=["TASK-001", "STORY-012"]))
+
+    fixed_tickets = planner.remove_unknown_dependencies()
+
+    assert [ticket["id"] for ticket in fixed_tickets] == ["TASK-002"]
+    assert read_ticket(tasks_path, "TASK-002")["dependencies"] == ["TASK-001"]
+
+
+def test_remove_unknown_dependencies_keeps_valid_dependencies(repository, tasks_path, planner):
+    write_ticket(tasks_path, build_ticket("TASK-001", status="done"))
+    write_ticket(tasks_path, build_ticket("TASK-002", dependencies=["TASK-001"]))
+
+    assert planner.remove_unknown_dependencies() == []
+    assert read_ticket(tasks_path, "TASK-002")["dependencies"] == ["TASK-001"]
+
+
+def test_planner_plans_tickets_after_removing_unknown_dependencies(repository, tasks_path, planner):
+    write_ticket(tasks_path, build_ticket("TASK-001", dependencies=["STORY-012"]))
+    assert planner.plan(0) == []
+
+    planner.remove_unknown_dependencies()
+
+    assert [ticket["id"] for ticket in planner.plan(0)] == ["TASK-001"]
+
+
 def test_planner_plans_children_after_removing_dependencies_on_their_epic(
     repository, tasks_path, planner
 ):

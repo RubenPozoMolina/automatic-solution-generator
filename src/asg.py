@@ -311,6 +311,7 @@ class AutomaticSolutionGenerator:
         while True:
             self.logger.log(logging.INFO, f"Starting sprint {sprint}")
             self.sprint_planner.remove_ancestor_dependencies()
+            self.sprint_planner.remove_unknown_dependencies()
             statuses_before = SprintReport.snapshot(self.load_tickets())
             self.sprint_planner.release_unready_tickets(sprint)
             planned_tickets = self._plan_sprint(sprint)
