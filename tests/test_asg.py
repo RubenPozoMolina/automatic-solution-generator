@@ -7,6 +7,7 @@ import pytest
 from src.asg import AutomaticSolutionGenerator
 from src.delivery_verifier import CheckResult, DeliveryReport
 from src.errors import SessionTimeoutError, SolutionGenerationError
+from src.project_repository import Release
 from src.uat_report import UatReport, UatScenario
 
 
@@ -1170,3 +1171,67 @@ def test_uat_asks_the_product_manager_and_reads_the_report(generator):
     assert generator._process_until.call_args.args[0] == "product-manager"
     assert "docker compose up" in generator._process_until.call_args.args[2]
     assert str(report_path) in generator._process_until.call_args.args[2]
+
+
+def prepare_release(generator, release):
+    generator.create_release = True
+    generator.project_repository = MagicMock()
+    generator.project_repository.release_trunk.return_value = release
+    generator.release_publisher = MagicMock()
+
+
+def test_generate_solution_publishes_the_release_after_the_acceptance(generator):
+    prepare_existing_project(generator)
+    generator._verify_delivery = MagicMock()
+    generator._accept_delivery = MagicMock()
+    generator._publish_release = MagicMock()
+
+    generator.generate_solution()
+
+    generator._publish_release.assert_called_once_with()
+
+
+def test_accepted_product_is_released_and_published(generator):
+    release = Release("v1.0.0", "- Add tables")
+    prepare_release(generator, release)
+    generator.release_version = "1.0.0"
+
+    generator._publish_release()
+
+    generator.project_repository.release_trunk.assert_called_once_with("1.0.0")
+    generator.release_publisher.publish.assert_called_once_with(release)
+
+
+def test_release_can_be_disabled(generator):
+    prepare_release(generator, Release("v1.0.0", ""))
+    generator.create_release = False
+
+    generator._publish_release()
+
+    generator.project_repository.release_trunk.assert_not_called()
+
+
+def test_no_release_is_created_without_repository(generator):
+    prepare_release(generator, Release("v1.0.0", ""))
+    generator.project_repository.is_configured.return_value = False
+
+    generator._publish_release()
+
+    generator.project_repository.release_trunk.assert_not_called()
+
+
+def test_failed_release_does_not_abort_the_generation(generator):
+    prepare_release(generator, None)
+
+    generator._publish_release()
+
+    generator.release_publisher.publish.assert_not_called()
+
+
+def test_release_is_enabled_by_default(config, logger):
+    generator = AutomaticSolutionGenerator(config, logger)
+
+    assert generator.create_release is True
+    assert generator.release_version is None
+    config["release_version"] = "2.1.0"
+    assert AutomaticSolutionGenerator(config, logger).release_version == "2.1.0"

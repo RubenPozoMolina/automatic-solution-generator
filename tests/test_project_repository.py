@@ -643,3 +643,65 @@ def test_clone_trunk_fails_when_the_remote_is_unreachable(project_path, logger, 
 
 def test_clone_trunk_requires_a_configured_remote(project_path, logger, tmp_path):
     assert ProjectRepository(str(project_path), None, logger).clone_trunk(str(tmp_path / "clone")) is False
+
+
+def release_trunk_with_commit(project_repository, project_path, file_name):
+    project_repository.prepare()
+    write_and_publish(project_repository, project_path, "TASK-001", file_name, integrate=True)
+
+
+def test_release_trunk_tags_the_pushed_trunk_tip_as_first_release(
+    project_repository, project_path, remote
+):
+    release_trunk_with_commit(project_repository, project_path, "a.txt")
+
+    release = project_repository.release_trunk()
+
+    assert release.tag == "v1.0.0"
+    assert "TASK-001: add a.txt" in release.notes
+    assert run_git(remote, "tag", "--list") == "v1.0.0"
+    assert run_git(remote, "rev-parse", "v1.0.0^{commit}") == run_git(remote, "rev-parse", "main")
+    assert "TASK-001: add a.txt" in run_git(remote, "tag", "--list", "--format=%(contents)", "v1.0.0")
+
+
+def test_release_trunk_is_idempotent_for_an_already_released_tip(
+    project_repository, project_path, remote
+):
+    release_trunk_with_commit(project_repository, project_path, "a.txt")
+    project_repository.release_trunk()
+
+    release = project_repository.release_trunk()
+
+    assert release.tag == "v1.0.0"
+    assert run_git(remote, "tag", "--list") == "v1.0.0"
+
+
+def test_release_trunk_bumps_the_minor_version_and_lists_only_new_changes(
+    project_repository, project_path, remote
+):
+    release_trunk_with_commit(project_repository, project_path, "a.txt")
+    project_repository.release_trunk()
+    write_and_publish(project_repository, project_path, "TASK-002", "b.txt", integrate=True)
+
+    release = project_repository.release_trunk()
+
+    assert release.tag == "v1.1.0"
+    assert release.notes == "- TASK-002: add b.txt"
+
+
+def test_release_trunk_uses_the_requested_version(project_repository, project_path, remote):
+    release_trunk_with_commit(project_repository, project_path, "a.txt")
+
+    assert project_repository.release_trunk("v0.1.0").tag == "v0.1.0"
+    assert run_git(remote, "tag", "--list") == "v0.1.0"
+
+
+def test_release_trunk_rejects_an_invalid_version(project_repository, project_path, remote):
+    release_trunk_with_commit(project_repository, project_path, "a.txt")
+
+    assert project_repository.release_trunk("first release") is None
+    assert run_git(remote, "tag", "--list") == ""
+
+
+def test_release_trunk_needs_a_configured_repository(project_path, logger):
+    assert ProjectRepository(str(project_path), None, logger).release_trunk() is None

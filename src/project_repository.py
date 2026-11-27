@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Callable, Iterator, Optional
 
 from utils.log_utils import LogUtils
@@ -14,6 +15,10 @@ DEFAULT_TRUNK_BRANCH = "main"
 DEFAULT_GIT_TIMEOUT = 120
 REMOTE_NAME = "origin"
 GITIGNORE_FILE_NAME = ".gitignore"
+RELEASE_TAG_PREFIX = "v"
+RELEASE_TAG_PATTERN = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?")
+INITIAL_RELEASE_VERSION = (1, 0, 0)
+MAX_RELEASE_NOTES = 50
 BRANCH_MERGE_STAGE = 2
 TRUNK_MERGE_STAGE = 3
 HEAD_REFERENCE_PREFIX = "ref: refs/heads/"
@@ -62,6 +67,12 @@ def protecting_orchestrator_files(method: Callable) -> Callable:
             return method(self, *arguments, **keyword_arguments)
 
     return wrapper
+
+
+@dataclass(frozen=True)
+class Release:
+    tag: str
+    notes: str
 
 
 class ProjectRepository:
@@ -396,6 +407,77 @@ class ProjectRepository:
             if line.startswith(HEAD_REFERENCE_PREFIX):
                 return line[len(HEAD_REFERENCE_PREFIX):].split("\t")[0].strip() or None
         return None
+
+    def release_trunk(self, version: Optional[str] = None) -> Optional[Release]:
+        """Tags the remote trunk tip as a release and pushes the tag. Never raises.
+
+        The tag lands on the commit that delivery verification cloned. Without `version`, the
+        first release is 1.0.0 and later ones bump the minor number. A trunk tip that is already
+        released keeps its tag, so repeated runs do not create duplicate releases.
+        """
+        if not self.is_configured() or not self._is_initialized():
+            return None
+        if not self._run("fetch", "--tags", REMOTE_NAME, self.trunk_branch):
+            return None
+        commit = self._read("rev-parse", f"{REMOTE_NAME}/{self.trunk_branch}")
+        if commit is None:
+            return None
+        released_tag = self._find_release_tag_at(commit)
+        if released_tag:
+            self.logger.log(logging.INFO, f"Trunk '{self.trunk_branch}' is already released as {released_tag}")
+            previous_tag = self._find_previous_release_tag(released_tag)
+            return Release(released_tag, self._build_release_notes(commit, previous_tag))
+        previous_tag = self._find_previous_release_tag()
+        tag = self._resolve_release_tag(version, previous_tag)
+        if tag is None:
+            return None
+        notes = self._build_release_notes(commit, previous_tag)
+        if not self._run(*GIT_IDENTITY, "tag", "--annotate", "--message", f"Release {tag}\n\n{notes}", tag, commit):
+            return None
+        if not self._run("push", REMOTE_NAME, tag):
+            self._run("tag", "--delete", tag, log_failure=False)
+            return None
+        self.logger.log(logging.INFO, f"Released {tag} on trunk '{self.trunk_branch}' of {self.remote_url}")
+        return Release(tag, notes)
+
+    def _resolve_release_tag(
+        self, version: Optional[str], previous_tag: Optional[str]
+    ) -> Optional[str]:
+        if version:
+            tag = version if version.startswith(RELEASE_TAG_PREFIX) else f"{RELEASE_TAG_PREFIX}{version}"
+            if RELEASE_TAG_PATTERN.fullmatch(tag):
+                return tag
+            self.logger.log(logging.WARNING, f"Invalid release version '{version}'; expected X.Y.Z")
+            return None
+        if previous_tag is None:
+            major, minor, patch = INITIAL_RELEASE_VERSION
+        else:
+            major, minor, _ = self._parse_release_tag(previous_tag)
+            minor, patch = minor + 1, 0
+        return f"{RELEASE_TAG_PREFIX}{major}.{minor}.{patch}"
+
+    @staticmethod
+    def _parse_release_tag(tag: str) -> tuple[int, int, int]:
+        match = RELEASE_TAG_PATTERN.fullmatch(tag)
+        return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+    def _list_release_tags(self, *arguments: str) -> list[str]:
+        output = self._read("tag", "--list", f"{RELEASE_TAG_PREFIX}[0-9]*", "--sort=-version:refname", *arguments)
+        return [tag for tag in (output or "").splitlines() if RELEASE_TAG_PATTERN.fullmatch(tag)]
+
+    def _find_release_tag_at(self, commit: str) -> Optional[str]:
+        return next(iter(self._list_release_tags("--points-at", commit)), None)
+
+    def _find_previous_release_tag(self, excluded_tag: Optional[str] = None) -> Optional[str]:
+        tags = [tag for tag in self._list_release_tags() if tag != excluded_tag]
+        return tags[0] if tags else None
+
+    def _build_release_notes(self, commit: str, previous_tag: Optional[str]) -> str:
+        revision_range = f"{previous_tag}..{commit}" if previous_tag else commit
+        subjects = self._read(
+            "log", "--no-merges", f"--max-count={MAX_RELEASE_NOTES}", "--format=- %s", revision_range
+        )
+        return subjects or "Initial release."
 
     def _adopt_remote_default_branch(self) -> None:
         remote_default_branch = self.detect_remote_default_branch()

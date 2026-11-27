@@ -8,6 +8,7 @@ from src.contract_tracker import ContractTracker
 from src.delivery_defect_factory import DeliveryDefectFactory
 from src.delivery_verifier import DEFAULT_CHECK_TIMEOUT, DeliveryReport, DeliveryVerifier
 from src.errors import SessionTimeoutError, SolutionGenerationError
+from src.github_release import GithubReleasePublisher
 from src.interview_tracker import InterviewTracker
 from src.project_repository import ProjectRepository
 from src.sprint_planner import SprintPlanner
@@ -105,6 +106,9 @@ class AutomaticSolutionGenerator:
         self.max_uat_fix_rounds = int(
             config.get("max_uat_fix_rounds", DEFAULT_MAX_UAT_FIX_ROUNDS)
         )
+        self.create_release = bool(config.get("create_release", True))
+        self.release_version = str(config["release_version"]) if config.get("release_version") else None
+        self.release_publisher = GithubReleasePublisher(self.project_repository.remote_url, logger)
         self.delivery_verifier = DeliveryVerifier(
             self.project_repository,
             logger,
@@ -315,6 +319,21 @@ class AutomaticSolutionGenerator:
         self._integrate_pending_branches(start_sprint)
         self._verify_delivery()
         self._accept_delivery()
+        self._publish_release()
+
+    def _publish_release(self) -> None:
+        """Releases the accepted trunk: a version tag and, on GitHub, a release with notes."""
+        if not self.create_release:
+            self.logger.log(logging.WARNING, "Release creation is disabled")
+            return
+        if not self.project_repository.is_configured():
+            self.logger.log(logging.INFO, "No release created: the 'repository' option is not set")
+            return
+        release = self.project_repository.release_trunk(self.release_version)
+        if release is None:
+            self.logger.log(logging.ERROR, "The accepted product could not be released")
+            return
+        self.release_publisher.publish(release)
 
     def _is_existing_project(self) -> bool:
         return (

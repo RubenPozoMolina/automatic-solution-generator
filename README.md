@@ -82,6 +82,8 @@ model: "provider/model-name"
 | `max_delivery_fix_rounds` | int | Rounds of fixing after a failed verification (default `2`). Each failed check becomes a `P0` `DEFECT-NNN` ticket, the sprints run again and the product is re-verified; the run fails if it still does not pass |
 | `run_uat` | bool | Run the user acceptance test after the delivery verification (default: the value of `verify_delivery`). The `product-manager` starts the product with `docker compose up`, checks every PRD requirement against it and writes `uat-report.json`; each rejected requirement becomes a `P0` `DEFECT-NNN` ticket, the sprints run again, the product is re-verified and accepted again |
 | `max_uat_fix_rounds` | int | Rounds of fixing after a rejected UAT (default `2`); the run fails if the product is still not accepted |
+| `create_release` | bool | Release the product once it has passed the delivery verification and the UAT (default `true`; requires `repository`). The tip of the remote trunk, the exact commit that was verified, gets an annotated tag `vX.Y.Z` whose message lists the commit subjects since the previous release, and the tag is pushed. The first release is `v1.0.0` and later ones bump the minor number; a trunk tip that is already tagged is not released twice. When the remote is hosted on GitHub and the GitHub CLI `gh` is installed and authenticated, a GitHub release with the same notes is also published. A failure while releasing is logged and never aborts the run |
+| `release_version` | string | Version of the release as `X.Y.Z` (for example `0.1.0`) instead of the automatic one |
 
 ## Usage
 
