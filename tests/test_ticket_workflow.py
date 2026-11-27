@@ -299,3 +299,69 @@ def test_ui_work_is_tested_by_the_visual_qa_agent(workflow, ticket, expected_tes
     assert workflow.apply_completion(ticket, STATUS_IN_REVIEW) is True
     assert ticket["status"] == STATUS_IN_TESTING
     assert ticket["assignee"] == expected_tester
+
+
+def test_testing_prompt_requires_the_production_build(workflow):
+    ticket = build_ticket(filepath="/tmp/TASK-001.json", status="in-testing")
+
+    prompt = workflow.build_prompt(ticket, 1)
+
+    assert "production build" in prompt
+    assert "Delivery contract" in prompt
+
+
+def test_implementation_prompt_does_not_repeat_the_production_build_instruction(workflow):
+    prompt = workflow.build_prompt(build_ticket(filepath="/tmp/TASK-001.json"), 0)
+
+    assert "production build" not in prompt
+
+
+def test_prompt_tells_the_agent_to_save_progress_before_the_session_limit(workflow):
+    prompt = workflow.build_prompt(build_ticket(filepath="/tmp/TASK-001.json"), 0)
+
+    assert "time limit" in prompt
+    assert "targeted test" in prompt
+
+
+def test_prompt_has_no_retry_instruction_before_any_failed_attempt(workflow):
+    prompt = workflow.build_prompt(build_ticket(filepath="/tmp/TASK-001.json"), 0)
+
+    assert "earlier attempt" not in prompt
+
+
+def test_prompt_after_a_failed_attempt_asks_to_continue_from_the_branch(workflow):
+    ticket = build_ticket(filepath="/tmp/TASK-001.json", status="in-progress")
+    workflow.record_failed_attempt(ticket, "session did not finish within 1800 seconds")
+
+    prompt = workflow.build_prompt(ticket, 1)
+
+    assert "1 earlier attempt(s)" in prompt
+    assert "session did not finish within 1800 seconds" in prompt
+    assert "git log" in prompt
+
+
+def test_failed_attempts_of_a_previous_phase_are_not_mentioned(workflow):
+    ticket = build_ticket(filepath="/tmp/TASK-001.json", status="in-progress")
+    workflow.record_failed_attempt(ticket, "timeout")
+    ticket["status"] = "in-review"
+
+    assert "earlier attempt" not in workflow.build_prompt(ticket, 1)
+
+
+def test_only_the_latest_failed_attempts_are_kept(workflow):
+    ticket = build_ticket(filepath="/tmp/TASK-001.json", status="in-progress")
+
+    for number in range(5):
+        workflow.record_failed_attempt(ticket, f"attempt {number}")
+
+    assert [attempt["reason"] for attempt in ticket["failedAttempts"]] == [
+        "attempt 2", "attempt 3", "attempt 4"
+    ]
+
+
+def test_completing_a_phase_clears_the_failed_attempts(workflow):
+    ticket = build_ticket(filepath="/tmp/TASK-001.json", status="in-progress", result="completed")
+    workflow.record_failed_attempt(ticket, "timeout")
+
+    assert workflow.apply_completion(ticket, "in-progress") is True
+    assert "failedAttempts" not in ticket

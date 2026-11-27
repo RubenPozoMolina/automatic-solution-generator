@@ -1,9 +1,14 @@
 import json
 import logging
 import os
+import time
 from typing import Any, Callable, Iterable, Optional, Union
 
+from src.contract_tracker import ContractTracker
+from src.delivery_defect_factory import DeliveryDefectFactory
+from src.delivery_verifier import DEFAULT_CHECK_TIMEOUT, DeliveryReport, DeliveryVerifier
 from src.errors import SessionTimeoutError, SolutionGenerationError
+from src.interview_tracker import InterviewTracker
 from src.project_repository import ProjectRepository
 from src.sprint_planner import SprintPlanner
 from src.sprint_report import SprintReport
@@ -17,6 +22,7 @@ from src.ticket_status import (
     normalize_status,
 )
 from src.ticket_workflow import TicketWorkflow
+from src.uat_report import UAT_REPORT_FILE_NAME, UatReport
 from utils.log_utils import LogUtils
 from utils.opencode_api import OpencodeAPI
 
@@ -35,6 +41,9 @@ DEFAULT_GENERATION_FOLLOW_UPS = 2
 TICKET_RESULT_FOLLOW_UPS = 1
 DEFAULT_SESSION_TIMEOUT = 1800
 DEFAULT_MAX_INTEGRATION_ATTEMPTS = 2
+DEFAULT_MAX_DELIVERY_FIX_ROUNDS = 2
+DEFAULT_MAX_UAT_FIX_ROUNDS = 2
+PRODUCT_MANAGER_AGENT = "product-manager"
 CONFLICT_RESOLUTION_FOLLOW_UPS = 1
 DEFAULT_CONFLICT_RESOLVER_AGENT = "software-architect"
 WRITE_TOOL_HINT = "with the `write` tool (arguments: `path`, `content`)"
@@ -88,6 +97,26 @@ class AutomaticSolutionGenerator:
         self.max_integration_attempts = int(
             config.get("max_integration_attempts", DEFAULT_MAX_INTEGRATION_ATTEMPTS)
         )
+        self.verify_delivery = bool(config.get("verify_delivery", True))
+        self.max_delivery_fix_rounds = int(
+            config.get("max_delivery_fix_rounds", DEFAULT_MAX_DELIVERY_FIX_ROUNDS)
+        )
+        self.run_uat = bool(config.get("run_uat", self.verify_delivery))
+        self.max_uat_fix_rounds = int(
+            config.get("max_uat_fix_rounds", DEFAULT_MAX_UAT_FIX_ROUNDS)
+        )
+        self.delivery_verifier = DeliveryVerifier(
+            self.project_repository,
+            logger,
+            config.get("delivery_checks"),
+            float(config.get("delivery_check_timeout", DEFAULT_CHECK_TIMEOUT))
+        )
+        self.delivery_defect_factory = DeliveryDefectFactory()
+        self.interview_tracker = InterviewTracker(
+            self.get_customer_interview(), self.project_path, logger
+        )
+        self.contract_tracker = ContractTracker(self.project_path, logger)
+        self.audit_existing_repository = bool(config.get("audit_existing_repository", True))
 
     def _create_opencode_api(self) -> OpencodeAPI:
         try:
@@ -145,17 +174,62 @@ class AutomaticSolutionGenerator:
     def get_tasks_path(self) -> str:
         return os.path.join(self.project_path, TASKS_DIRECTORY_NAME)
 
-    def get_requirements_analysis(self) -> str:
+    def get_uat_report_path(self) -> str:
+        return os.path.join(self.project_path, UAT_REPORT_FILE_NAME)
+
+    def get_uat_prompt(self) -> str:
         return (
+            f"Run the user acceptance test (UAT) of the delivered product in {self.project_path}. "
+            f"Read the PRD at {self.get_prd_path()} and README.md. Load the docker-test-runner "
+            f"skill and start the application exactly as README.md documents, with "
+            f"`docker compose up --build --detach --wait`; never run project code on the host. "
+            f"Then, acting as the customer, try every requirement and acceptance criterion of "
+            f"the PRD against the running application (HTTP requests or a containerized "
+            f"browser) and run the `smoke` service (`docker compose run --rm smoke`). A "
+            f"requirement that is missing, incomplete or does not behave as specified is "
+            f"'failed'. Finally stop everything with `docker compose down --volumes "
+            f"--remove-orphans`. Do not change the product code. Write your verdict to "
+            f"{self.get_uat_report_path()} {WRITE_TOOL_HINT} as JSON: "
+            f'{{"result": "passed" or "failed", "scenarios": [{{"requirement": "<PRD '
+            f'requirement>", "status": "passed" or "failed", "evidence": "<what you did '
+            f'and saw>"}}]}} with one scenario per PRD requirement. The result is "passed" only '
+            f"when every scenario passed."
+        )
+
+    def get_requirements_analysis(self) -> str:
+        prompt = (
             f"Create PRD from interview in: {self.get_customer_interview()}. "
             f"Save the PRD in: {self.get_prd_path()}"
+        )
+        if os.path.isfile(self.get_prd_path()):
+            prompt += (
+                ". The interview changed since the existing PRD was written: update that PRD so "
+                "it reflects the current interview, keeping the requirements that still apply"
+            )
+        return prompt
+
+    def get_audit_prompt(self, reason: str) -> str:
+        return (
+            f"The product in {self.project_path} was already built, and {reason} since then. "
+            f"Do not rebuild it: audit the existing repository (source code, tests, README.md, "
+            f"docker-compose.yml, Dockerfiles) against the PRD at {self.get_prd_path()} and "
+            f"against the delivery contract of your skills and agent instructions (every product "
+            f"starts with `docker compose up`, has a `smoke` service and documents both in "
+            f"README.md). Compare it with the existing tickets in {self.get_tasks_path()}. For "
+            f"every requirement that is missing, incomplete or changed, and every deviation from "
+            f"the delivery contract, create one ticket in 'backlog' with the create-ticket skill "
+            f"as a separate JSON file in that directory, citing the evidence you found. Do not "
+            f"create tickets for work that is already implemented or that an open ticket already "
+            f"covers, and do not change the product code or any existing ticket. Creating no "
+            f"ticket is correct when the repository already complies."
         )
 
     def get_generate_tasks(self) -> str:
         return (
             f"Analyze PRD at {self.get_prd_path()} and create all tasks using the create-ticket skill. "
             f"Each task must be saved as a separate JSON file in the {self.get_tasks_path()} directory. "
-            f"If previous tasks exist, do not create tasks that have already been created"
+            f"If previous tasks exist, do not create tasks that have already been created; "
+            f"create only the tasks needed for requirements that no existing task covers"
         )
 
     def get_plan_sprint_prompt(
@@ -229,33 +303,180 @@ class AutomaticSolutionGenerator:
             raise SolutionGenerationError("Opencode is not running")
 
         self._prepare_project()
-        if self.resume and os.path.isfile(self.get_prd_path()):
-            self.logger.log(logging.INFO, f"Resuming: PRD already exists at {self.get_prd_path()}")
-        else:
-            self._generate_prd()
-        if self.resume and self.load_tickets():
-            self.logger.log(
-                logging.INFO,
-                f"Resuming: tickets already exist in {self.get_tasks_path()}"
-            )
-        else:
-            self._generate_tasks()
+        project_existed = self._is_existing_project()
+        prd_regenerated = self._ensure_prd()
+        self._ensure_tasks(prd_regenerated)
+        self._audit_existing_repository(project_existed, prd_regenerated)
+        self.interview_tracker.record()
+        self.contract_tracker.record()
         start_sprint = self._get_start_sprint()
         self._integrate_pending_branches(start_sprint)
         self._run_sprints(start_sprint)
         self._integrate_pending_branches(start_sprint)
+        self._verify_delivery()
+        self._accept_delivery()
+
+    def _is_existing_project(self) -> bool:
+        return (
+            self.resume
+            and os.path.isfile(self.get_prd_path())
+            and bool(self.load_tickets())
+        )
+
+    def _audit_existing_repository(self, project_existed: bool, prd_regenerated: bool) -> None:
+        """Turns the gap between an already built product and the current inputs into tickets.
+
+        A changed interview or changed generator agents and skills must not force a rebuild:
+        the product manager compares the existing repository with them and only the missing
+        work is ticketed.
+        """
+        if not (self.audit_existing_repository and project_existed):
+            return
+        reasons = []
+        if prd_regenerated:
+            reasons.append("the customer interview changed")
+        if self.contract_tracker.has_changed():
+            reasons.append("the generator agents and skills changed")
+        if not reasons:
+            return
+        reason = " and ".join(reasons)
+        tickets_before = len(self.load_tickets())
+        self.logger.log(logging.INFO, f"Auditing the existing repository because {reason}")
+        self.process(
+            PROJECT_MANAGER_AGENT,
+            self._get_latest_ticket_sprint(),
+            self.get_audit_prompt(reason),
+            [self.get_prd_path()]
+        )
+        created = len(self.load_tickets()) - tickets_before
+        self.logger.log(logging.INFO, f"The repository audit created {created} tickets")
+
+    def _ensure_prd(self) -> bool:
+        """Generates the PRD unless it can be resumed. Returns True when it was (re)generated."""
+        if self.resume and os.path.isfile(self.get_prd_path()):
+            if not self.interview_tracker.has_changed():
+                self.logger.log(logging.INFO, f"Resuming: PRD already exists at {self.get_prd_path()}")
+                return False
+            self.logger.log(logging.INFO, "Regenerating the PRD because the interview changed")
+        self._generate_prd()
+        return True
+
+    def _ensure_tasks(self, prd_regenerated: bool) -> None:
+        if self.resume and not prd_regenerated and self.load_tickets():
+            self.logger.log(
+                logging.INFO,
+                f"Resuming: tickets already exist in {self.get_tasks_path()}"
+            )
+            return
+        self._generate_tasks()
 
     def _get_start_sprint(self) -> int:
         if not self.resume:
             return 0
+        start_sprint = self._get_latest_ticket_sprint()
+        if start_sprint:
+            self.logger.log(logging.INFO, f"Resuming sprints from sprint {start_sprint}")
+        return start_sprint
+
+    def _get_latest_ticket_sprint(self) -> int:
         sprints = [
             sprint for sprint in map(self._ticket_sprint, self.load_tickets())
             if sprint is not None
         ]
-        start_sprint = max(sprints, default=0)
-        if start_sprint:
-            self.logger.log(logging.INFO, f"Resuming sprints from sprint {start_sprint}")
-        return start_sprint
+        return max(sprints, default=0)
+
+    def _verify_delivery(self) -> None:
+        """Refuses to finish until the trunk works when cloned from scratch.
+
+        Closed tickets only prove that agents reported success; this check runs the documented
+        Docker commands on a clean clone and turns every failure into a ticket to fix.
+        """
+        if not self.verify_delivery:
+            self.logger.log(logging.WARNING, "Delivery verification is disabled")
+            return
+        if not self.project_repository.is_configured():
+            raise SolutionGenerationError(
+                "Delivery verification needs the 'repository' option to clone the product; "
+                "set 'verify_delivery: false' to skip it explicitly"
+            )
+        report = self.delivery_verifier.verify()
+        for fix_round in range(1, self.max_delivery_fix_rounds + 1):
+            if report.passed:
+                return
+            self.logger.log(
+                logging.WARNING,
+                f"Delivery verification failed; fix round {fix_round}/{self.max_delivery_fix_rounds}"
+            )
+            self._create_delivery_defects(report)
+            sprint = self._get_latest_ticket_sprint()
+            self._run_sprints(sprint)
+            self._integrate_pending_branches(sprint)
+            report = self.delivery_verifier.verify()
+        if not report.passed:
+            raise SolutionGenerationError(
+                f"The delivered product failed verification after "
+                f"{self.max_delivery_fix_rounds} fix rounds:\n{report.describe()}"
+            )
+
+    def _accept_delivery(self) -> None:
+        """Refuses to finish until the product manager accepts the running product.
+
+        The QA smoke test proves the main parts work; the UAT proves the product does what the
+        PRD specified. Every rejected requirement becomes a ticket and the product is verified
+        and accepted again.
+        """
+        if not self.run_uat:
+            self.logger.log(logging.WARNING, "User acceptance test is disabled")
+            return
+        report = self._run_uat()
+        for fix_round in range(1, self.max_uat_fix_rounds + 1):
+            if report.passed:
+                return
+            self.logger.log(
+                logging.WARNING,
+                f"User acceptance test failed; fix round {fix_round}/{self.max_uat_fix_rounds}"
+            )
+            self._create_delivery_defects(report)
+            sprint = self._get_latest_ticket_sprint()
+            self._run_sprints(sprint)
+            self._integrate_pending_branches(sprint)
+            self._verify_delivery()
+            report = self._run_uat()
+        if not report.passed:
+            raise SolutionGenerationError(
+                f"The product was not accepted after {self.max_uat_fix_rounds} fix rounds:\n"
+                f"{report.describe()}"
+            )
+
+    def _run_uat(self) -> UatReport:
+        report_path = self.get_uat_report_path()
+        if os.path.isfile(report_path):
+            os.remove(report_path)
+        self._process_until(
+            PRODUCT_MANAGER_AGENT,
+            self._get_latest_ticket_sprint(),
+            self.get_uat_prompt(),
+            [self.get_prd_path()],
+            lambda: os.path.isfile(report_path),
+            f"The UAT report {report_path} does not exist yet. Continue now: finish the "
+            f"acceptance test and write the report to that path {WRITE_TOOL_HINT}.",
+            self.generation_follow_ups
+        )
+        report = UatReport.load(report_path)
+        self.logger.log(
+            logging.INFO if report.passed else logging.ERROR,
+            f"User acceptance test:\n{report.describe()}"
+        )
+        return report
+
+    def _create_delivery_defects(self, report: Union[DeliveryReport, UatReport]) -> None:
+        for failure in report.failures:
+            payload, file_stem = self.delivery_defect_factory.build(failure, self.load_tickets())
+            ticket = self.ticket_repository.create_ticket(payload, file_stem)
+            self.logger.log(
+                logging.INFO,
+                f"Created delivery defect ticket {ticket['filename']} for check '{failure.name}'"
+            )
 
     def _prepare_project(self) -> None:
         config = self.opencode_api.get_config()
@@ -271,12 +492,13 @@ class AutomaticSolutionGenerator:
             raise SolutionGenerationError("Customer interview path is not configured")
 
         prd_path = self.get_prd_path()
+        started_at = time.time()
         created = self._process_until(
             "product-manager",
             0,
             self.get_requirements_analysis(),
             [interview_path],
-            lambda: os.path.isfile(prd_path),
+            lambda: os.path.isfile(prd_path) and os.path.getmtime(prd_path) >= started_at,
             f"The PRD file {prd_path} does not exist yet. Continue now: write the complete "
             f"PRD to that path {WRITE_TOOL_HINT}.",
             self.generation_follow_ups
@@ -507,11 +729,14 @@ class AutomaticSolutionGenerator:
                 f"Ticket {ticket.get('filename')} keeps status '{previous_status}' "
                 f"in sprint {sprint}: {error}"
             )
+            self._record_failed_attempt(ticket, str(error))
             return False
         updated_ticket = self._reload_ticket(ticket)
         if updated_ticket is None:
             return False
         moved = self._save_ticket_transition(updated_ticket, sprint, previous_status)
+        if normalize_status(updated_ticket.get("status")) == previous_status:
+            self._record_failed_attempt(updated_ticket, "the agent registered no result")
         if moved:
             integrate = is_closed(updated_ticket)
             published = self.project_repository.publish(
@@ -522,6 +747,14 @@ class AutomaticSolutionGenerator:
             if integrate and not published:
                 self._integrate_with_conflict_resolution(updated_ticket, sprint)
         return moved
+
+    def _record_failed_attempt(self, ticket: dict[str, Any], reason: str) -> None:
+        """Keeps what an unfinished attempt leaves behind so the next attempt continues from it."""
+        current_ticket = self._reload_ticket(ticket)
+        if current_ticket is None:
+            return
+        self.ticket_workflow.record_failed_attempt(current_ticket, reason)
+        self.ticket_repository.save_ticket(current_ticket)
 
     def _integrate_pending_branches(self, sprint: int) -> None:
         """Merges the branches of finished tickets that an earlier integration left behind."""

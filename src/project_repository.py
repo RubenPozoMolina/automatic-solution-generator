@@ -1,8 +1,12 @@
+import functools
 import logging
 import os
 import re
+import shutil
 import subprocess
-from typing import Optional
+import tempfile
+from contextlib import contextmanager
+from typing import Callable, Iterator, Optional
 
 from utils.log_utils import LogUtils
 
@@ -10,11 +14,16 @@ DEFAULT_TRUNK_BRANCH = "main"
 DEFAULT_GIT_TIMEOUT = 120
 REMOTE_NAME = "origin"
 GITIGNORE_FILE_NAME = ".gitignore"
+BRANCH_MERGE_STAGE = 2
+TRUNK_MERGE_STAGE = 3
 HEAD_REFERENCE_PREFIX = "ref: refs/heads/"
 TICKET_BRANCH_PREFIX = "ticket/"
 GITIGNORE_ENTRIES = (
     "tasks/",
     "prd.md",
+    ".prd-interview.sha256",
+    ".generator-contract.sha256",
+    "uat-report.json",
     "node_modules/",
     "*.log",
     "*.pid",
@@ -30,11 +39,29 @@ GITIGNORE_ENTRIES = (
     "build/",
     "coverage/",
 )
+ORCHESTRATOR_PATHS = (
+    "tasks",
+    "prd.md",
+    ".prd-interview.sha256",
+    ".generator-contract.sha256",
+    "uat-report.json",
+)
 GIT_IDENTITY = ("-c", "user.name=ASG", "-c", "user.email=asg@localhost")
 GIT_ENVIRONMENT = {
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
 }
+
+
+def protecting_orchestrator_files(method: Callable) -> Callable:
+    """Restores the orchestrator files after a Git operation that may rewrite the working tree."""
+
+    @functools.wraps(method)
+    def wrapper(self: "ProjectRepository", *arguments, **keyword_arguments):
+        with self._preserved_orchestrator_files():
+            return method(self, *arguments, **keyword_arguments)
+
+    return wrapper
 
 
 class ProjectRepository:
@@ -98,6 +125,7 @@ class ProjectRepository:
         safe_id = re.sub(r"\.{2,}", ".", safe_id).strip("-.") or "ticket"
         return f"{TICKET_BRANCH_PREFIX}{safe_id}"
 
+    @protecting_orchestrator_files
     def start_ticket(self, ticket_id: str) -> bool:
         """Checks out the short-lived branch of the ticket, creating it from the trunk."""
         if not self.is_configured():
@@ -106,6 +134,7 @@ class ProjectRepository:
             return False
         return self._switch_to_branch(self.get_ticket_branch(ticket_id))
 
+    @protecting_orchestrator_files
     def publish(self, ticket_id: str, message: str, integrate: bool = False) -> bool:
         """Commits pending changes to the ticket branch and pushes it. Never raises.
 
@@ -157,6 +186,35 @@ class ProjectRepository:
             return
         if self._run(*GIT_IDENTITY, "commit", "--message", "Initialize trunk"):
             self._run("push", "--set-upstream", REMOTE_NAME, self.trunk_branch)
+
+    @contextmanager
+    def _preserved_orchestrator_files(self) -> Iterator[None]:
+        """Keeps the tickets and the PRD safe from branches that track them.
+
+        When an agent commits them and a later commit untracks them, switching or rebasing
+        replays the deletion on disk, and the orchestrator loses its state.
+        """
+        with tempfile.TemporaryDirectory(prefix="asg-orchestrator-files-") as backup_path:
+            saved_paths = [
+                name for name in ORCHESTRATOR_PATHS
+                if self._copy(os.path.join(self.project_path, name), os.path.join(backup_path, name))
+            ]
+            try:
+                yield
+            finally:
+                for name in saved_paths:
+                    self._copy(os.path.join(backup_path, name), os.path.join(self.project_path, name))
+
+    @staticmethod
+    def _copy(source: str, destination: str) -> bool:
+        if os.path.isdir(source):
+            shutil.copytree(source, destination, dirs_exist_ok=True)
+            return True
+        if os.path.isfile(source):
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            shutil.copy2(source, destination)
+            return True
+        return False
 
     def _ref_exists(self, reference: str) -> bool:
         return self._run("rev-parse", "--verify", "--quiet", reference, log_failure=False)
@@ -222,6 +280,7 @@ class ProjectRepository:
             branches.add(re.sub(rf"^refs/(heads|remotes/{REMOTE_NAME})/", "", reference))
         return sorted(branches)
 
+    @protecting_orchestrator_files
     def start_conflict_resolution(self, ticket_id: str) -> Optional[list[str]]:
         """Merges the remote trunk into the ticket branch and leaves the conflicts for an agent.
 
@@ -249,7 +308,33 @@ class ProjectRepository:
             self._run("merge", "--abort", log_failure=False)
             self.logger.log(logging.WARNING, f"Could not merge trunk into '{branch}'")
             return None
-        return self._drop_ignored_conflicts(conflicted_files.splitlines())
+        conflicted_paths = self._merge_gitignore_conflict(conflicted_files.splitlines())
+        return self._drop_ignored_conflicts(conflicted_paths)
+
+    def _merge_gitignore_conflict(self, conflicted_files: list[str]) -> list[str]:
+        """Resolves a `.gitignore` conflict by keeping the entries of both sides.
+
+        The orchestrator owns this file, so an agent is never asked to merge it.
+        """
+        if GITIGNORE_FILE_NAME not in conflicted_files:
+            return conflicted_files
+        branch_entries = self._read_merge_stage(GITIGNORE_FILE_NAME, BRANCH_MERGE_STAGE)
+        trunk_entries = self._read_merge_stage(GITIGNORE_FILE_NAME, TRUNK_MERGE_STAGE)
+        if branch_entries is None or trunk_entries is None:
+            return conflicted_files
+        merged_entries = [*trunk_entries, *(entry for entry in branch_entries if entry not in trunk_entries)]
+        with open(os.path.join(self.project_path, GITIGNORE_FILE_NAME), "w", encoding="utf-8") as file:
+            file.write("\n".join(merged_entries) + "\n")
+        self._ensure_gitignore()
+        if not self._run("add", GITIGNORE_FILE_NAME):
+            return conflicted_files
+        return [path for path in conflicted_files if path != GITIGNORE_FILE_NAME]
+
+    def _read_merge_stage(self, path: str, stage: int) -> Optional[list[str]]:
+        completed = self._execute(("show", f":{stage}:{path}"))
+        if completed is None or completed.returncode != 0:
+            return None
+        return completed.stdout.splitlines()
 
     def _drop_ignored_conflicts(self, conflicted_files: list[str]) -> list[str]:
         """Untracks conflicting files that `.gitignore` excludes (build output) instead of merging them."""
@@ -273,6 +358,7 @@ class ProjectRepository:
         )
         return output.splitlines() if output else []
 
+    @protecting_orchestrator_files
     def finish_conflict_resolution(self, ticket_id: str, files: list[str]) -> bool:
         """Concludes the merge started by `start_conflict_resolution` once no markers remain."""
         remaining = self.find_conflict_markers(files)
@@ -290,8 +376,18 @@ class ProjectRepository:
             return self._run(*GIT_IDENTITY, "commit", "--no-edit")
         return self._commit(f"{ticket_id}: resolve conflicts with {self.trunk_branch}")
 
+    @protecting_orchestrator_files
     def abort_conflict_resolution(self) -> None:
         self._run("merge", "--abort", log_failure=False)
+
+    def clone_trunk(self, destination: str) -> bool:
+        """Clones the trunk from the remote, as anyone downloading the project would."""
+        if not self.is_configured():
+            return False
+        return self._run(
+            "clone", "--quiet", "--branch", self.trunk_branch, "--single-branch",
+            self.remote_url, destination
+        )
 
     def detect_remote_default_branch(self) -> Optional[str]:
         """Returns the default branch of the remote, or None when it has none or is unreachable."""

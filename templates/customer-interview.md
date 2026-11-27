@@ -112,7 +112,18 @@
 
 ---
 
-### 4.2 Timeline
+### 4.2 Local Deployment
+
+**How should the application be deployed and tested locally?**
+
+- **Single-command deployment (e.g., `docker compose up`):**
+  
+- **Additional services needed locally (database, sample data, etc.):**
+  
+
+---
+
+### 4.3 Timeline
 
 **Are there important dates or deadlines we should consider?**
 
@@ -120,7 +131,7 @@
 
 ---
 
-### 4.3 Budget
+### 4.4 Budget
 
 **Are there budget constraints?**
 
@@ -146,6 +157,7 @@
 | **Core Features** | __________________ |
 | **User Base** | __________________ |
 | **Tech Stack** | __________________ |
+| **Local Deployment** | __________________ |
 | **Timeline** | __________________ |
 
 ---
@@ -163,6 +175,14 @@ Once I receive your answers to the above questions, I'll ask more targeted techn
 3. Guide the customer through each section
 4. Capture their answers in the provided spaces
 5. Complete the Interview Summary section
+6. Update the status to "Completed"
+7. Proceed with PRD, user stories, and roadmap creation
+
+---
+
+**Template Version:** 1.0
+**Last Updated:** October 20, 2026
+the Interview Summary section
 6. Update the status to "Completed"
 7. Proceed with PRD, user stories, and roadmap creation
 

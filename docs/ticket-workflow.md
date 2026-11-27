@@ -268,6 +268,33 @@ flowchart TD
     transitions (`max_status_history`, default 10). Critical lifecycle counters (such as `blockedRetryCount`)
     are persisted independently on the ticket to guarantee consistency.
 
+### 8.1 Delivery verification (orchestrator-owned)
+
+A ticket in `done` only proves that agents reported success. When every ticket is closed the
+orchestrator verifies the product itself, on a clean clone of the trunk (no `node_modules`,
+`dist`, test artifacts or locally built images):
+
+1. `docker build -t <image> .`
+2. `docker compose -f docker-compose.test.yml run --rm tests`
+3. `README.md` must document the test compose file and `docker run`.
+
+Every failed check creates a `DEFECT-NNN` ticket (`task`, `P0`, `backlog`, created by
+`orchestrator`) whose description holds the real command output. It follows the normal lifecycle,
+the sprints run again and the product is re-verified, up to `max_delivery_fix_rounds`. The run
+fails, instead of reporting success, when the product still does not pass. The contract that
+agents must satisfy is described in the `docker-test-runner` skill (*Delivery contract*).
+
+### 8.2 Attempts that end without a result
+
+An agent session is interrupted after `session_timeout` seconds. When an attempt ends that way, or
+ends without a `result`, the ticket keeps its status and the orchestrator records the attempt in
+the ticket (`failedAttempts`, the last three). The next attempt at the same phase receives the
+reasons in its prompt and is told to continue from the commits already on the ticket branch and
+from `resultEvidence` instead of starting over. Every prompt also tells the agent to commit and
+record evidence as it goes, to iterate with the smallest targeted test command and to run the
+complete suite only once. The record is removed when the phase completes. A ticket that never
+registers a result still stops the run after `max_stalled_sprints` sprints without progress.
+
 ## 9. Status update example
 
 ```json

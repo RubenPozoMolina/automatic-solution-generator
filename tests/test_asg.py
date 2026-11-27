@@ -5,7 +5,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.asg import AutomaticSolutionGenerator
+from src.delivery_verifier import CheckResult, DeliveryReport
 from src.errors import SessionTimeoutError, SolutionGenerationError
+from src.uat_report import UatReport, UatScenario
 
 
 @pytest.fixture
@@ -18,6 +20,7 @@ def config(tmp_path):
         "opencode_user": "user",
         "opencode_password": "password",
         "model": "nvidia-free/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "verify_delivery": False,
     }
 
 
@@ -471,6 +474,34 @@ def test_process_ticket_keeps_status_when_session_times_out(generator):
     assert read_ticket(generator, "TASK-001")["status"] == "in-testing"
 
 
+def test_process_ticket_records_the_failed_attempt_when_session_times_out(generator):
+    write_ticket(
+        generator.get_tasks_path(),
+        {"id": "TASK-001", "status": "in-progress", "sprint": 0, "assignee": "devops-engineer"}
+    )
+    generator.process = MagicMock(side_effect=SessionTimeoutError("did not finish"))
+
+    generator._process_ticket(generator.load_tickets()[0], 0)
+
+    attempts = read_ticket(generator, "TASK-001")["failedAttempts"]
+    assert [(attempt["status"], attempt["reason"]) for attempt in attempts] == [
+        ("in-progress", "did not finish")
+    ]
+
+
+def test_process_ticket_records_the_failed_attempt_when_no_result_is_registered(generator):
+    write_ticket(
+        generator.get_tasks_path(),
+        {"id": "TASK-001", "status": "in-progress", "sprint": 0, "assignee": "devops-engineer"}
+    )
+    generator._process_until = MagicMock(return_value=False)
+
+    assert generator._process_ticket(generator.load_tickets()[0], 0) is False
+
+    attempts = read_ticket(generator, "TASK-001")["failedAttempts"]
+    assert attempts[0]["reason"] == "the agent registered no result"
+
+
 def prepare_existing_project(generator):
     Path(generator.project_path).mkdir(parents=True, exist_ok=True)
     Path(generator.get_prd_path()).write_text("prd", encoding="utf-8")
@@ -482,6 +513,8 @@ def prepare_existing_project(generator):
     generator._generate_prd = MagicMock()
     generator._generate_tasks = MagicMock()
     generator._run_sprints = MagicMock()
+    generator.process = MagicMock()
+    generator.contract_tracker.record()
 
 
 def test_generate_solution_resumes_existing_project(generator):
@@ -492,6 +525,130 @@ def test_generate_solution_resumes_existing_project(generator):
     generator._generate_prd.assert_not_called()
     generator._generate_tasks.assert_not_called()
     generator._run_sprints.assert_called_once_with(7)
+
+
+def prepare_existing_project_with_interview(generator, recorded_content):
+    prepare_existing_project(generator)
+    interview = Path(generator.get_customer_interview())
+    interview.write_text("interview v1", encoding="utf-8")
+    if recorded_content is not None:
+        interview.write_text(recorded_content, encoding="utf-8")
+        generator.interview_tracker.record()
+    interview.write_text("interview v1", encoding="utf-8")
+
+
+def test_generate_solution_resumes_when_interview_is_unchanged(generator):
+    prepare_existing_project_with_interview(generator, "interview v1")
+
+    generator.generate_solution()
+
+    generator._generate_prd.assert_not_called()
+    generator._generate_tasks.assert_not_called()
+
+
+def test_generate_solution_regenerates_prd_and_tasks_when_interview_changed(generator):
+    prepare_existing_project_with_interview(generator, "interview v0")
+
+    generator.generate_solution()
+
+    generator._generate_prd.assert_called_once()
+    generator._generate_tasks.assert_called_once()
+    generator._run_sprints.assert_called_once_with(7)
+
+
+def test_generate_solution_regenerates_prd_when_interview_was_never_recorded(generator):
+    prepare_existing_project_with_interview(generator, None)
+
+    generator.generate_solution()
+
+    generator._generate_prd.assert_called_once()
+    generator._generate_tasks.assert_called_once()
+
+
+def test_generate_solution_records_interview_after_regeneration(generator):
+    prepare_existing_project_with_interview(generator, "interview v0")
+
+    generator.generate_solution()
+
+    assert generator.interview_tracker.has_changed() is False
+
+
+def test_generate_solution_does_not_audit_an_unchanged_project(generator):
+    prepare_existing_project_with_interview(generator, "interview v1")
+
+    generator.generate_solution()
+
+    generator.process.assert_not_called()
+
+
+def test_generate_solution_audits_existing_repository_when_interview_changed(generator):
+    prepare_existing_project_with_interview(generator, "interview v0")
+
+    generator.generate_solution()
+
+    agent, _, prompt, files = generator.process.call_args.args
+    assert agent == "project-manager"
+    assert "the customer interview changed" in prompt
+    assert "the generator agents and skills changed" not in prompt
+    assert files == [generator.get_prd_path()]
+    generator._run_sprints.assert_called_once_with(7)
+
+
+def test_generate_solution_audits_existing_repository_when_generator_changed(generator):
+    prepare_existing_project_with_interview(generator, "interview v1")
+    Path(generator.contract_tracker.fingerprint_path).write_text("outdated\n", encoding="utf-8")
+
+    generator.generate_solution()
+
+    prompt = generator.process.call_args.args[2]
+    assert "the generator agents and skills changed" in prompt
+    assert "the customer interview changed" not in prompt
+    generator._generate_prd.assert_not_called()
+    generator._generate_tasks.assert_not_called()
+
+
+def test_generate_solution_records_contract_after_audit(generator):
+    prepare_existing_project_with_interview(generator, "interview v1")
+    Path(generator.contract_tracker.fingerprint_path).write_text("outdated\n", encoding="utf-8")
+
+    generator.generate_solution()
+
+    assert generator.contract_tracker.has_changed() is False
+
+
+def test_generate_solution_does_not_record_contract_when_audit_fails(generator):
+    prepare_existing_project_with_interview(generator, "interview v1")
+    Path(generator.contract_tracker.fingerprint_path).write_text("outdated\n", encoding="utf-8")
+    generator.process = MagicMock(side_effect=SolutionGenerationError("audit failed"))
+
+    with pytest.raises(SolutionGenerationError):
+        generator.generate_solution()
+
+    assert generator.contract_tracker.has_changed() is True
+
+
+def test_generate_solution_skips_audit_when_disabled(generator):
+    prepare_existing_project_with_interview(generator, "interview v0")
+    generator.audit_existing_repository = False
+
+    generator.generate_solution()
+
+    generator.process.assert_not_called()
+
+
+def test_generate_solution_does_not_audit_a_new_project(generator):
+    generator.is_opencode_running = MagicMock(return_value=True)
+    generator._prepare_project = MagicMock()
+    generator._generate_prd = MagicMock()
+    generator._generate_tasks = MagicMock(
+        side_effect=lambda: write_ticket(generator.get_tasks_path(), {"id": "TASK-001"})
+    )
+    generator._run_sprints = MagicMock()
+    generator.process = MagicMock()
+
+    generator.generate_solution()
+
+    generator.process.assert_not_called()
 
 
 def test_generate_solution_regenerates_everything_without_resume(generator):
@@ -824,3 +981,192 @@ def test_no_pending_branches_means_no_git_work(generator):
     generator._integrate_pending_branches(0)
 
     generator.project_repository.start_conflict_resolution.assert_not_called()
+
+
+FAILED_REPORT = DeliveryReport([
+    CheckResult("docker build -t app .", False, "Exit code 2. Output tail:\nTS6133"),
+    CheckResult("readme", True),
+])
+PASSED_REPORT = DeliveryReport([CheckResult("readme", True)])
+
+
+def prepare_delivery_verification(generator, reports):
+    generator.verify_delivery = True
+    generator.project_repository = MagicMock()
+    generator.project_repository.is_configured.return_value = True
+    generator.delivery_verifier = MagicMock()
+    generator.delivery_verifier.verify.side_effect = reports
+    generator._run_sprints = MagicMock()
+    generator._integrate_pending_branches = MagicMock()
+    write_ticket(generator.get_tasks_path(), {"id": "TASK-001", "status": "done", "sprint": 4})
+
+
+def list_ticket_ids(generator):
+    return [ticket["id"] for ticket in generator.load_tickets()]
+
+
+def test_generate_solution_verifies_delivery_after_the_sprints(generator):
+    prepare_existing_project(generator)
+    generator._verify_delivery = MagicMock()
+
+    generator.generate_solution()
+
+    generator._verify_delivery.assert_called_once_with()
+
+
+def test_delivery_verification_can_be_disabled_explicitly(generator):
+    generator.delivery_verifier = MagicMock()
+
+    generator._verify_delivery()
+
+    generator.delivery_verifier.verify.assert_not_called()
+
+
+def test_delivery_verification_requires_a_repository_to_clone(generator):
+    generator.verify_delivery = True
+    generator.delivery_verifier = MagicMock()
+
+    with pytest.raises(SolutionGenerationError, match="verify_delivery: false"):
+        generator._verify_delivery()
+
+    generator.delivery_verifier.verify.assert_not_called()
+
+
+def test_delivered_product_that_passes_verification_creates_no_defects(generator):
+    prepare_delivery_verification(generator, [PASSED_REPORT])
+
+    generator._verify_delivery()
+
+    assert list_ticket_ids(generator) == ["TASK-001"]
+    generator._run_sprints.assert_not_called()
+
+
+def test_failed_verification_creates_defect_and_runs_sprints_until_it_passes(generator):
+    prepare_delivery_verification(generator, [FAILED_REPORT, PASSED_REPORT])
+
+    generator._verify_delivery()
+
+    assert list_ticket_ids(generator) == ["DEFECT-001", "TASK-001"]
+    defect = next(ticket for ticket in generator.load_tickets() if ticket["id"] == "DEFECT-001")
+    assert defect["status"] == "backlog"
+    assert defect["priority"] == "P0"
+    assert "TS6133" in defect["description"]
+    generator._run_sprints.assert_called_once_with(4)
+    generator._integrate_pending_branches.assert_called_once_with(4)
+    assert generator.delivery_verifier.verify.call_count == 2
+
+
+def test_verification_that_keeps_failing_aborts_after_the_fix_rounds(generator):
+    generator.max_delivery_fix_rounds = 2
+    prepare_delivery_verification(generator, [FAILED_REPORT] * 3)
+
+    with pytest.raises(SolutionGenerationError, match="failed verification after 2 fix rounds"):
+        generator._verify_delivery()
+
+    assert list_ticket_ids(generator) == ["DEFECT-001", "DEFECT-002", "TASK-001"]
+    assert generator._run_sprints.call_count == 2
+    assert generator.delivery_verifier.verify.call_count == 3
+
+
+def test_verification_without_fix_rounds_fails_immediately(generator):
+    generator.max_delivery_fix_rounds = 0
+    prepare_delivery_verification(generator, [FAILED_REPORT])
+
+    with pytest.raises(SolutionGenerationError, match="docker build"):
+        generator._verify_delivery()
+
+    generator._run_sprints.assert_not_called()
+
+
+PASSED_UAT = UatReport([UatScenario("Create a table", True)], "passed")
+FAILED_UAT = UatReport(
+    [UatScenario("Export the diagram", False, "404 on /export")], "failed"
+)
+
+
+def prepare_acceptance(generator, reports):
+    generator.run_uat = True
+    generator._run_uat = MagicMock(side_effect=reports)
+    generator._verify_delivery = MagicMock()
+    generator._run_sprints = MagicMock()
+    generator._integrate_pending_branches = MagicMock()
+    write_ticket(generator.get_tasks_path(), {"id": "TASK-001", "status": "done", "sprint": 4})
+
+
+def test_generate_solution_accepts_delivery_after_verifying_it(generator):
+    prepare_existing_project(generator)
+    generator._verify_delivery = MagicMock()
+    generator._accept_delivery = MagicMock()
+
+    generator.generate_solution()
+
+    generator._accept_delivery.assert_called_once_with()
+
+
+def test_uat_defaults_to_the_delivery_verification_setting(config, logger):
+    config["verify_delivery"] = True
+
+    assert AutomaticSolutionGenerator(config, logger).run_uat is True
+    config["run_uat"] = False
+    assert AutomaticSolutionGenerator(config, logger).run_uat is False
+
+
+def test_uat_can_be_disabled_explicitly(generator):
+    generator._run_uat = MagicMock()
+
+    generator._accept_delivery()
+
+    generator._run_uat.assert_not_called()
+
+
+def test_accepted_product_creates_no_defects(generator):
+    prepare_acceptance(generator, [PASSED_UAT])
+
+    generator._accept_delivery()
+
+    assert list_ticket_ids(generator) == ["TASK-001"]
+    generator._run_sprints.assert_not_called()
+
+
+def test_rejected_requirement_creates_defect_and_verifies_and_accepts_again(generator):
+    prepare_acceptance(generator, [FAILED_UAT, PASSED_UAT])
+
+    generator._accept_delivery()
+
+    assert list_ticket_ids(generator) == ["DEFECT-001", "TASK-001"]
+    defect = next(ticket for ticket in generator.load_tickets() if ticket["id"] == "DEFECT-001")
+    assert "404 on /export" in defect["description"]
+    generator._run_sprints.assert_called_once_with(4)
+    generator._verify_delivery.assert_called_once_with()
+    assert generator._run_uat.call_count == 2
+
+
+def test_product_that_is_never_accepted_aborts_after_the_fix_rounds(generator):
+    generator.max_uat_fix_rounds = 2
+    prepare_acceptance(generator, [FAILED_UAT] * 3)
+
+    with pytest.raises(SolutionGenerationError, match="not accepted after 2 fix rounds"):
+        generator._accept_delivery()
+
+    assert generator._run_sprints.call_count == 2
+
+
+def test_uat_asks_the_product_manager_and_reads_the_report(generator):
+    Path(generator.project_path).mkdir(parents=True, exist_ok=True)
+    report_path = Path(generator.get_uat_report_path())
+    report_path.write_text("stale", encoding="utf-8")
+
+    def write_report(*_arguments):
+        report_path.write_text(json.dumps({
+            "result": "passed",
+            "scenarios": [{"requirement": "Create a table", "status": "passed"}],
+        }), encoding="utf-8")
+
+    generator._process_until = MagicMock(side_effect=write_report)
+
+    report = generator._run_uat()
+
+    assert report.passed is True
+    assert generator._process_until.call_args.args[0] == "product-manager"
+    assert "docker compose up" in generator._process_until.call_args.args[2]
+    assert str(report_path) in generator._process_until.call_args.args[2]

@@ -125,3 +125,30 @@ def test_save_updates_last_valid_version(tasks_path, repository):
     path.write_text(BROKEN_JSON, encoding="utf-8")
 
     assert repository.load_tickets()[0]["status"] == "in-review"
+
+
+def test_create_ticket_writes_a_new_ticket_file(tasks_path, repository):
+    ticket = repository.create_ticket({"id": "DEFECT-001", "status": "backlog"}, "DEFECT-001-build")
+
+    assert ticket["filename"] == "DEFECT-001-build.json"
+    assert json.loads((tasks_path / "DEFECT-001-build.json").read_text(encoding="utf-8")) == {
+        "id": "DEFECT-001", "status": "backlog"
+    }
+    assert [loaded["id"] for loaded in repository.load_tickets()] == ["DEFECT-001"]
+
+
+def test_create_ticket_creates_the_tasks_directory(tmp_path, logger):
+    repository = TicketRepository(str(tmp_path / "missing" / "tasks"), logger)
+
+    repository.create_ticket({"id": "DEFECT-001"}, "DEFECT-001")
+
+    assert (tmp_path / "missing" / "tasks" / "DEFECT-001.json").is_file()
+
+
+def test_create_ticket_never_overwrites_an_existing_ticket(tasks_path, repository):
+    write_ticket(tasks_path, {"id": "TASK-001", "status": "done"})
+
+    with pytest.raises(SolutionGenerationError, match="already exists"):
+        repository.create_ticket({"id": "TASK-001", "status": "backlog"}, "TASK-001")
+
+    assert json.loads((tasks_path / "TASK-001.json").read_text(encoding="utf-8"))["status"] == "done"

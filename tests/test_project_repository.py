@@ -325,6 +325,33 @@ def test_orchestrator_files_stay_on_disk_when_switching_between_tickets(
     assert not [path for path in tracked_files if path.startswith("tasks/")]
 
 
+def test_orchestrator_files_survive_integration_when_an_agent_committed_them(
+    project_repository, project_path, remote, tmp_path
+):
+    project_repository.prepare()
+    write_and_publish(project_repository, project_path, "S-001", "a.txt", integrate=True)
+    project_repository.start_ticket("S-002")
+    create_orchestrator_files(project_path)
+    (project_path / ".gitignore").write_text("", encoding="utf-8")
+    run_git(project_path, "add", "--all")
+    run_git(project_path, "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-m", "track them")
+    colleague = tmp_path / "colleague"
+    run_git(tmp_path, "clone", str(remote), str(colleague))
+    (colleague / "b.txt").write_text("b", encoding="utf-8")
+    run_git(colleague, "add", "b.txt")
+    run_git(colleague, "-c", "user.name=c", "-c", "user.email=c@c", "commit", "-m", "add b")
+    run_git(colleague, "push", "origin", "main")
+    (project_path / "c.txt").write_text("c", encoding="utf-8")
+
+    assert project_repository.publish("S-002", "S-002: add c", integrate=True) is True
+
+    assert (project_path / "tasks" / "story-S-007.json").read_text(encoding="utf-8") == "{}"
+    assert (project_path / "prd.md").read_text(encoding="utf-8") == "# PRD"
+    tracked_files = list_tracked_files(remote, "main")
+    assert "c.txt" in tracked_files
+    assert "prd.md" not in tracked_files
+
+
 def test_publish_untracks_ignored_files_that_were_already_committed(
     project_repository, project_path, remote
 ):
@@ -567,3 +594,52 @@ def test_conflicts_in_ignored_build_output_are_not_left_for_the_agent(
 
     assert "b.txt" in run_git(remote, "ls-tree", "--name-only", "main").splitlines()
     assert "dist" not in run_git(remote, "ls-tree", "--name-only", "main").splitlines()
+
+
+def test_gitignore_conflicts_are_merged_without_an_agent(
+    project_repository, project_path, remote, tmp_path
+):
+    project_repository.prepare()
+    write_and_publish(project_repository, project_path, "TASK-001", "a.txt", integrate=True)
+    project_repository.start_ticket("TASK-002")
+    colleague = tmp_path / "colleague"
+    run_git(tmp_path, "clone", str(remote), str(colleague))
+    with open(colleague / ".gitignore", "a", encoding="utf-8") as file:
+        file.write("trunk-cache/\n")
+    run_git(colleague, "-c", "user.name=c", "-c", "user.email=c@c", "commit", "-am", "ignore trunk cache")
+    run_git(colleague, "push", "origin", "main")
+    with open(project_path / ".gitignore", "a", encoding="utf-8") as file:
+        file.write("ticket-cache/\n")
+    (project_path / "b.txt").write_text("b", encoding="utf-8")
+    assert project_repository.publish("TASK-002", "add b", integrate=True) is False
+
+    assert project_repository.start_conflict_resolution("TASK-002") == []
+    assert project_repository.finish_conflict_resolution("TASK-002", []) is True
+    assert project_repository.publish("TASK-002", "integrate", integrate=True) is True
+
+    trunk_gitignore = run_git(remote, "show", "main:.gitignore").splitlines()
+    assert {"trunk-cache/", "ticket-cache/", "tasks/", "prd.md"} <= set(trunk_gitignore)
+    assert "ticket/TASK-002" not in list_branches(remote)
+
+
+def test_clone_trunk_downloads_only_the_committed_trunk(project_repository, project_path, remote, tmp_path):
+    project_repository.prepare()
+    write_and_publish(project_repository, project_path, "TASK-001", "index.html", integrate=True)
+    (project_path / "node_modules").mkdir()
+    destination = tmp_path / "clone"
+
+    assert project_repository.clone_trunk(str(destination)) is True
+
+    assert (destination / "index.html").is_file()
+    assert not (destination / "node_modules").exists()
+
+
+def test_clone_trunk_fails_when_the_remote_is_unreachable(project_path, logger, tmp_path):
+    project_path.mkdir()
+    repository = ProjectRepository(str(project_path), str(tmp_path / "missing.git"), logger)
+
+    assert repository.clone_trunk(str(tmp_path / "clone")) is False
+
+
+def test_clone_trunk_requires_a_configured_remote(project_path, logger, tmp_path):
+    assert ProjectRepository(str(project_path), None, logger).clone_trunk(str(tmp_path / "clone")) is False

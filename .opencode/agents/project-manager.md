@@ -75,6 +75,16 @@ Before finishing:
 3. Create any missing tickets.
 4. Report the final matrix and the total number of tickets created.
 
+### 2b. Auditing an Existing Repository
+
+When the prompt says the product was already built and the interview or the generator changed, never rebuild it:
+
+- Read the PRD, the existing tickets, and the repository itself (source code, tests, `README.md`, `docker-compose.yml`, Dockerfiles)
+- Check every PRD requirement and the delivery contract (`docker compose up`, a `smoke` service, both documented in `README.md`) against what the code really does, not against ticket statuses
+- Create one `backlog` ticket per missing, incomplete or changed requirement and per contract deviation, citing the evidence (file, command output)
+- Do not create tickets for work already implemented or already covered by an open ticket
+- Do not change product code or existing tickets; creating no ticket is correct when the repository already complies
+
 ### 3. Intelligent Prioritization
 
 Evaluate and prioritize each ticket based on:

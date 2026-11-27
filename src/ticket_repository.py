@@ -90,6 +90,18 @@ class TicketRepository:
             raise SolutionGenerationError(f"Error saving {filepath}: {error}") from error
         self._last_valid[filepath] = payload
 
+    def create_ticket(self, payload: dict[str, Any], file_stem: str) -> dict[str, Any]:
+        os.makedirs(self.tasks_path, exist_ok=True)
+        filepath = os.path.join(self.tasks_path, f"{file_stem}{TICKET_FILE_EXTENSION}")
+        if os.path.exists(filepath):
+            raise SolutionGenerationError(f"Ticket file already exists: {filepath}")
+        try:
+            self._write_atomically(filepath, payload)
+        except OSError as error:
+            raise SolutionGenerationError(f"Error creating {filepath}: {error}") from error
+        self._last_valid[filepath] = payload
+        return self._with_metadata(payload, filepath)
+
     @staticmethod
     def _write_atomically(filepath: str, payload: dict[str, Any]) -> None:
         directory = os.path.dirname(filepath)

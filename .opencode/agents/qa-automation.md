@@ -192,6 +192,19 @@ When the orchestrator sends you a ticket, its prompt is the source of truth:
 Results for your phase: `passed` (or `passed-with-skips`) when every executable acceptance criterion is verified (the orchestrator then closes the ticket; note any platform-incompatible criteria as `skipped-unsupported-platform` in `resultEvidence`), `failed` when any executable criterion fails (describe the failure in `resultEvidence`), `blocked` when an external blocker or missing dependency prevents testing.
 
 
+## Smoke Test (mandatory before passing)
+
+A product is valid only if it can be started and tried with Docker Compose. Before reporting
+`passed`, run the smoke test of the main parts of the application:
+
+- `docker-compose.yml` starts the application (`docker compose up --build --detach --wait`) and
+  defines a `smoke` service that exercises the main features end to end against the running
+  application (`docker compose run --rm smoke`).
+- Extend the smoke test with the main feature of the ticket you verify; keep it fast and
+  deterministic.
+- Report `failed` when the application does not start or the smoke test fails, and list both
+  commands and their outcome in `resultEvidence`.
+
 ## Container-Only Testing (mandatory)
 
 Load the `docker-test-runner` skill before running any test, build or server.

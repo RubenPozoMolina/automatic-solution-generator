@@ -71,10 +71,32 @@ CONTAINER_TESTING_INSTRUCTION = (
     "Run every test, browser, build and application server inside Docker containers "
     "(docker-test-runner skill); never run them directly on the host."
 )
+PRODUCTION_BUILD_INSTRUCTION = (
+    "Also run the production build (for example `npm run build`, which type-checks) and, when "
+    "the project has them, `docker build` and the compose test service in Docker: unit test "
+    "runners do not type-check. Follow the 'Delivery contract' of the docker-test-runner skill."
+)
+SMOKE_TEST_INSTRUCTION = (
+    "Also run the smoke test: start the application with `docker compose up --build --detach "
+    "--wait`, run the `smoke` compose service (`docker compose run --rm smoke`) that exercises "
+    "the main features end to end against the running application, then `docker compose down "
+    "--volumes --remove-orphans`. When the project has no application compose file or `smoke` "
+    "service yet, report `failed` unless this ticket creates them. Extend the smoke test with "
+    "the feature of this ticket when it is a main feature."
+)
 VISUAL_TESTING_INSTRUCTION = (
     "Follow the visual-qa skill: exercise the real UI in a containerized browser, "
     "capture screenshots, check that every field and control is fully visible and that "
     "interactions (for example relationships between tables) work end to end."
+)
+FAILED_ATTEMPTS_FIELD = "failedAttempts"
+MAX_RECORDED_FAILED_ATTEMPTS = 3
+WORK_BUDGET_INSTRUCTION = (
+    "Your session is interrupted when its time limit expires and anything not saved is lost. "
+    "Commit your work on the ticket branch as you go, append each finished step to "
+    "'resultEvidence' in the ticket JSON right away, iterate with the smallest targeted test "
+    "command (a single spec file or test) and run the complete suite only once at the end, "
+    "wrapping long commands with `timeout`."
 )
 RESULT_INSTRUCTIONS = (
     "write a 'result' field in the ticket JSON "
@@ -98,6 +120,8 @@ PROMPT_BY_STATUS = {
     STATUS_IN_REVIEW: "Review the implementation and decide: approve or request changes.",
     STATUS_IN_TESTING: (
         "Verify the acceptance criteria and decide: pass or fail. "
+        f"{PRODUCTION_BUILD_INSTRUCTION} "
+        f"{SMOKE_TEST_INSTRUCTION} "
         "If certain criteria cannot be executed due to host platform or OS limitations "
         "(e.g., unsupported browsers or platform-specific tools), document them as "
         "skipped-unsupported-platform in resultEvidence and pass the executable criteria "
@@ -164,6 +188,8 @@ class TicketWorkflow:
             f"{instruction} "
             f"{CONTAINER_TESTING_INSTRUCTION} "
             f"{self._build_agent_specific_instruction(ticket)}"
+            f"{WORK_BUDGET_INSTRUCTION} "
+            f"{self._build_retry_instruction(ticket)}"
             "Perform only the work of the current phase in this sprint; the next phase "
             "will happen in a later sprint. "
             f"When your phase is complete, {RESULT_INSTRUCTIONS}"
@@ -174,6 +200,34 @@ class TicketWorkflow:
         if ticket.get("assignee") == VISUAL_QA:
             return f"{VISUAL_TESTING_INSTRUCTION} "
         return ""
+
+    @staticmethod
+    def _build_retry_instruction(ticket: dict[str, Any]) -> str:
+        status = normalize_status(ticket.get("status"))
+        attempts = [
+            attempt for attempt in ticket.get(FAILED_ATTEMPTS_FIELD) or []
+            if attempt.get("status") == status
+        ]
+        if not attempts:
+            return ""
+        reasons = "; ".join(str(attempt.get("reason")) for attempt in attempts)
+        return (
+            f"{len(attempts)} earlier attempt(s) at this phase ended without a registered "
+            f"result ({reasons}). Their commits are already on the ticket branch and their "
+            f"evidence is in 'resultEvidence': read `git log` and the evidence, continue from "
+            f"there instead of starting over, and register the result as soon as the "
+            f"acceptance criteria are met or, when the remaining work does not fit, register a "
+            f"'failed' result that lists exactly what is still missing. "
+        )
+
+    def record_failed_attempt(self, ticket: dict[str, Any], reason: str) -> None:
+        attempts = list(ticket.get(FAILED_ATTEMPTS_FIELD) or [])
+        attempts.append({
+            "status": normalize_status(ticket.get("status")),
+            "reason": reason,
+            "timestamp": self._now(),
+        })
+        ticket[FAILED_ATTEMPTS_FIELD] = attempts[-MAX_RECORDED_FAILED_ATTEMPTS:]
 
     @staticmethod
     def build_result_reminder(ticket: dict[str, Any]) -> str:
@@ -209,6 +263,7 @@ class TicketWorkflow:
         ticket["status"] = target_status
         ticket["assignee"] = self._assignee_for_status(target_status, ticket)
         ticket.pop("result", None)
+        ticket.pop(FAILED_ATTEMPTS_FIELD, None)
         ticket["updatedAt"] = self._now()
         return True
 

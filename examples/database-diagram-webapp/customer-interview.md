@@ -122,6 +122,10 @@
 - Graphic design. Import and export database models.
 - We want to use open-source technologies.
 - We need a light web framework.
+- **Local deployment:**
+- The whole application (web frontend and backend) must be deployable locally with a single Docker Compose command (`docker compose up`), without any additional manual installation or configuration steps.
+- Docker Compose must also start a PostgreSQL 14 or later instance with sample data so the PostgreSQL import and export features can be tried locally.
+- The README must document this command and the URL where the application is available.
 
 ---
 
@@ -159,4 +163,5 @@ All questions completed. Key takeaways:
 - **Core Features:** Visual graphic design, import/export database models (JSON format and PostgreSQL)
 - **User Base:** Public application, single role (no auth required)
 - **Tech Stack:** Open-source, lightweight web framework, small local backend only for the PostgreSQL connection
+- **Deployment:** Single `docker compose up` command to run the full application locally, including a PostgreSQL instance for testing
 - **Nice-to-have:** Connections to other databases besides PostgreSQL

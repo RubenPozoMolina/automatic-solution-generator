@@ -82,6 +82,12 @@ Notes:
 
 - Use `-v "$PROJECT_DIR":/work` (read-write) only when the tool must write inside the project
   (for example `node_modules`); prefer a `tmpfs` or copying into the container otherwise.
+- With a read-only `/work`, **every tool output must be redirected to `/artifacts` or `/tmp`**:
+  Playwright writes `test-results/` (`outputDir`) and the HTML report (`reporter` `outputFolder`)
+  next to the config unless told otherwise, and a missing or read-only directory crashes the run
+  (`ENOENT: mkdir '/work/test-results'`). Read the target directory from an environment variable
+  (for example `outputDir: process.env.ARTIFACTS_DIR ?? 'test-results'`) and set it in the container.
+  The same applies to coverage, caches and build output.
 - With `--user "$(id -u):$(id -g)"` the user has no home directory in the container, so give tools a
   writable one: `--tmpfs /tmp -e HOME=/tmp -e npm_config_cache=/tmp/.npm`.
 - Never use `sudo`, and never run `chown`/`chmod` on project files to work around permissions:
@@ -137,12 +143,53 @@ For visual and exploratory checks use the `visual-qa` skill, which builds on thi
 
 When the project has no containerized test setup yet, create one before running tests:
 
-- `Dockerfile` (or `docker/Dockerfile.test`) based on a pinned image from the table above.
-- Optional `docker-compose.test.yml` with `app` and `tests` services on a private network.
-- A short **"Running the tests"** section in the project `README.md` with the exact
-  `docker` commands.
+- `Dockerfile` at the project root that builds and serves the production application.
+- `docker-compose.test.yml` with a `tests` service (and an `app` service when browser tests need
+  one) on a private network, based on pinned images from the table above.
+- A **"Running the application"** and a **"Running the tests"** section in the project
+  `README.md` with the exact `docker` commands.
 
 Commit these files so every agent runs the tests the same way.
+
+## Delivery contract
+
+The orchestrator does not trust ticket results. When all tickets are closed it clones the trunk
+into an empty directory, as a user downloading the repository would, and runs:
+
+1. `docker build -t <image> .`
+2. `docker compose -f docker-compose.test.yml run --rm tests`
+3. `docker compose up --build --detach --wait` with `docker-compose.yml`: the product must start
+   and become healthy so that anyone can try it, not only run its tests.
+4. `docker compose run --rm smoke`: the `smoke` service of `docker-compose.yml` is the QA smoke
+   test; it exercises the main features end to end against the running application.
+5. a check that `README.md` mentions `docker-compose.test.yml`, `docker run` (when a
+   `Dockerfile` exists), `docker compose up` and `smoke`.
+
+After these checks the product manager runs a user acceptance test (UAT): it starts the product
+with `docker compose up` and verifies every PRD requirement against it. A rejected requirement
+becomes a defect ticket too.
+
+Any failure becomes a `P0` defect ticket and delays delivery. To pass it:
+
+- **Run the production build, not only the tests.** Unit test runners such as `vitest` or `jest`
+  do not type-check the code, so errors that `tsc` reports in `npm run build` stay invisible until
+  the `Dockerfile` runs it. The build must also succeed with the test files present, or exclude them
+  through a dedicated build `tsconfig`.
+- **Nothing may depend on your working directory.** The clean clone has no `node_modules`, `dist`,
+  `test-results`, `qa-artifacts` or locally built images: the test image installs its own
+  dependencies (`npm ci`), creates the directories it writes to, and writes only to `/artifacts`
+  or `/tmp` when the project is mounted read-only.
+- **The product must be runnable.** `docker-compose.yml` starts the application with a healthcheck
+  (`docker compose up --build --detach --wait`) and a `smoke` service (`profiles: [smoke]` is fine)
+  that depends on the healthy `app` and fails with a non-zero exit code when a main feature breaks.
+- **Wait for readiness.** The `tests` service must wait for `app` (healthcheck plus
+  `depends_on: condition: service_healthy`) before the first request.
+- **Document only verified commands.** Every command in `README.md` (prerequisites, how to start
+  the application and its URL, how to run the tests, known limitations) must be copied from a
+  command you ran successfully. Never document npm scripts or files that do not exist.
+- **Prove it from a clean clone** before reporting `passed` on an infrastructure, QA or final
+  ticket: `git clone . "$(mktemp -d)"` (commit first), run the two commands above inside the clone,
+  and list both commands and their outcome in `resultEvidence`.
 
 ## Evidence
 
